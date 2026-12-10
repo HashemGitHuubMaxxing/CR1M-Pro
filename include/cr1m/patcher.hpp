@@ -7,6 +7,7 @@
 #include "cr1m/aob.hpp"
 #include "cr1m/auth_proof.hpp"
 #include "cr1m/build_config.hpp"
+#include "cr1m/vrr.hpp"
 #include <cstdint>
 #include <vector>
 
@@ -14,7 +15,10 @@ namespace cr1m {
 
 using SigManifestProvider = bool (*)(bool is64, bool allowNetwork, SignedSigManifest& outManifest);
 
-void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionState* sess = nullptr);
+void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionState* sess = nullptr,
+                                         bool allowSwapEffectUpgrade = false,
+                                         SwapTokenState* outExeSwapBefore = nullptr,
+                                         bool* outRegOk = nullptr);
 void RevertModEffects(ModSessionState& sess);
 
 bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt, uint32_t txtRva,

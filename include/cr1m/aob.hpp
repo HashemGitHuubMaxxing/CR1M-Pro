@@ -7,11 +7,12 @@
 #include "cr1m/build_config.hpp"
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cr1m {
 
-inline constexpr const char* kModVersion = "2.4.0";
+inline constexpr const char* kModVersion = "2.5.0";
 
 struct PatElem {
     int16_t b;
@@ -35,7 +36,12 @@ struct ModSessionState {
     DWORD origPriority = NORMAL_PRIORITY_CLASS;
     DWORD mainTid = 0;
     int origThreadPrio = THREAD_PRIORITY_NORMAL;
+    DWORD renderTid = 0;
+    int origRenderThreadPrio = THREAD_PRIORITY_NORMAL;
     bool win10WasUnpatched = false;
+    bool skipWin10Patch = false;
+    bool legacyWin10Patched = false;
+    bool forceSpinPacer = false;
     std::vector<PatchBackup> backups;
 
     void recordOriginal(uint32_t rva, const std::vector<uint8_t>& curBytes);
@@ -92,6 +98,8 @@ struct PatchReport {
 class ScopedProcessFreeze final {
 public:
     explicit ScopedProcessFreeze(HANDLE hp);
+    ScopedProcessFreeze(HANDLE hp, DWORD pid, bool is64,
+                        const std::vector<std::pair<uintptr_t, size_t>>& guardRanges);
     ~ScopedProcessFreeze();
     ScopedProcessFreeze(const ScopedProcessFreeze&) = delete;
     ScopedProcessFreeze& operator=(const ScopedProcessFreeze&) = delete;

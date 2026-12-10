@@ -94,6 +94,8 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     if (!rLoopB) {
         rLoopB = ResolveLoopBByIat(txt.data(), txt.size(), txtRva, base, true, iat.pSleepRva, hp, caveMagic);
     }
+    uint32_t rPresentBuf = ScanAob(txt.data(), txt.size(), txtRva,
+        "8B 15 ?? ?? ?? ?? D1 EA 83 E2 01 ?? ?? ?? ?? ?? ?? 45|E8 33|?? C0|?? FF|?? 50|?? 40|??", 17);
 
     uint32_t rGetFps = ScanAob(txt.data(), txt.size(), txtRva,
         "24 50 48 83 C4 20 41 5F 41 5E 5F C3 8B C6 EB E3 8B 05 ?? ?? ?? ?? C3 CC CC CC CC CC CC CC CC CC 8B|B8 ?? ?? ?? ?? ?? C3|90 CC CC CC CC CC CC CC CC CC 40 53 48 83 EC 20 8B 0D", 32);
@@ -127,9 +129,39 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
 
     uint32_t rSetFps = ScanAob(txt.data(), txt.size(), txtRva,
         "49 8B 73 28 49 8B E3 41 5E 5F 5D C3 CC CC CC 89|C3 ?? ?? ?? ?? ?? C3|90 CC CC CC CC CC CC CC CC CC 48 89 5C 24 18 48 89 74 24 20 88 54 24 10 57 48", 15);
+    if (!rSetFps) {
+        rSetFps = ScanAob(txt.data(), txt.size(), txtRva,
+            "89|C3 ?? ?? ?? ?? ?? C3|90 CC CC CC CC CC CC CC CC CC 48 89 5C 24 18 88 54 24 10 56 57 41 56 48 81 EC ?? ?? 00 00 48 8B 05", 0);
+    }
+    auto resolveSetFpsFromGetPair = [&](uint32_t gRva) -> uint32_t {
+        if (!gRva) return 0;
+        uint32_t found = 0;
+        for (size_t i = 0; i + 24 < txt.size(); ++i) {
+            if (txt[i] != 0xE8) continue;
+            int32_t rel = *reinterpret_cast<const int32_t*>(&txt[i + 1]);
+            if (txtRva + static_cast<uint32_t>(i) + 5u + static_cast<uint32_t>(rel) != gRva) continue;
+            for (size_t k = 5; k <= 16 && i + k + 5 <= txt.size(); ++k) {
+                if (txt[i + k] != 0xE8) continue;
+                int32_t rel2 = *reinterpret_cast<const int32_t*>(&txt[i + k + 1]);
+                uint32_t cand = txtRva + static_cast<uint32_t>(i + k) + 5u + static_cast<uint32_t>(rel2);
+                if (cand < txtRva || static_cast<size_t>(cand - txtRva) + 7u > txt.size()) continue;
+                const uint8_t* p = &txt[cand - txtRva];
+                bool unpatched = (p[0] == 0x89 && p[1] == 0x0D && p[6] == 0xC3);
+                bool patched   = (p[0] == 0xC3 && p[1] == 0x90 && p[2] == 0x90 && p[3] == 0x90 && p[4] == 0x90 && p[5] == 0x90 && p[6] == 0x90);
+                if (unpatched || patched) {
+                    if (found && found != cand) return 0;
+                    found = cand;
+                }
+            }
+        }
+        return found;
+    };
     extractLimitFromGetSet(rGetFps, rSetFps);
     if (!rSetFps && fpsLimRva) {
         rSetFps = ResolveSetFpsFromLimitRva(txt.data(), txt.size(), txtRva, base, true, fpsLimRva);
+    }
+    if (!rSetFps && rGetFps) {
+        rSetFps = resolveSetFpsFromGetPair(rGetFps);
     }
 
     uint32_t rWin10 = 0;
@@ -177,8 +209,9 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     uint32_t rPrecacheCamo2 = rPrecacheCamo1 ? (rPrecacheCamo1 + 19u) : 0u;
 
     // 2. Tier 3 RSA 2048 signed remote hotfix manifest (ONLY invoked when 1+ required slot missed locally)
+    bool skipWin10 = (sess && sess->skipWin10Patch);
     auto hasAnyMissing = [&]() -> bool {
-        return !rSwitchT || !rLoopB || !rGetFps || !rSetFps || !rWin10 ||
+        return !rSwitchT || !rLoopB || !rGetFps || !rSetFps || (!rWin10 && !skipWin10) ||
                !rUpdSnap || !rUpdRotSnap || !rUpdRoundf || !rRotBr || !rRotAcc ||
                !rSilVisDup || !rSilAddDedup || !rPrecacheCamo1 || !rPrecacheCamo2;
     };
@@ -227,11 +260,26 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
             if (!rSetFps && fpsLimRva) {
                 rSetFps = ResolveSetFpsFromLimitRva(txt.data(), txt.size(), txtRva, base, true, fpsLimRva);
             }
+            if (!rSetFps && rGetFps) {
+                rSetFps = resolveSetFpsFromGetPair(rGetFps);
+            }
         }
     }
 
-    // 3. Apply Core FPS Unlock & Win10 patches atomically
-    ScopedProcessFreeze freeze(hp);
+    // 3. Apply Core FPS Unlock & Win10 patches atomically (IP-safe freeze across ALL multi-byte sites)
+    DWORD targetPid = sess ? sess->pid : GetProcessId(hp);
+    std::vector<std::pair<uintptr_t, size_t>> guardRanges;
+    if (rLoopB) guardRanges.push_back({ base + rLoopB, 6 });
+    if (rPresentBuf) guardRanges.push_back({ base + rPresentBuf, 6 });
+    if (rSwitchT) guardRanges.push_back({ base + rSwitchT, 5 });
+    if (rGetFps) guardRanges.push_back({ base + rGetFps, 7 });
+    if (rSetFps) guardRanges.push_back({ base + rSetFps, 7 });
+    if (rWin10) guardRanges.push_back({ base + rWin10, 3 });
+    if (rUpdRoundf) guardRanges.push_back({ base + rUpdRoundf, 25 });
+    if (rSilAddDedup) guardRanges.push_back({ base + rSilAddDedup, 22 });
+    if (rPrecacheCamo1) guardRanges.push_back({ base + rPrecacheCamo1, 5 });
+    if (rPrecacheCamo2) guardRanges.push_back({ base + rPrecacheCamo2, 5 });
+    ScopedProcessFreeze freeze(hp, targetPid, true, guardRanges);
     uint8_t fpsB[4];
     memcpy(fpsB, &targetFps, 4);
 
@@ -268,11 +316,21 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         ++report.failCount;
     }
 
-    if (rWin10) {
+    {
         static constexpr uint8_t w10[3] = { 0xB0, 0x01, 0xC3 };
-        w10Ok = ApplyPatchLogged(hp, base, rWin10, w10, sizeof(w10), report, sess);
-    } else {
-        ++report.failCount;
+        uint8_t curW10[3]{};
+        bool readW10 = (rWin10 != 0) && ReadMem(hp, base + rWin10, curW10, 3);
+        bool alreadyPatchedW10 = readW10 && (memcmp(curW10, w10, 3) == 0);
+        if (skipWin10) {
+            ++report.okCount;
+            w10Ok = true;
+            if (sess && alreadyPatchedW10) sess->legacyWin10Patched = true;
+        } else if (rWin10) {
+            if (sess && readW10 && !alreadyPatchedW10) sess->win10WasUnpatched = true;
+            w10Ok = ApplyPatchLogged(hp, base, rWin10, w10, sizeof(w10), report, sess);
+        } else {
+            ++report.failCount;
+        }
     }
     report.fpsCoreOk = swOk && gfOk && sfOk && w10Ok;
 
@@ -376,7 +434,7 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     }
     report.spottingOk = svOk && saOk && c1Ok && c2Ok;
 
-    // 6. Deploy Dynamic Pacer Cave
+    // 6. Deploy CRM6.5 Hybrid WaitableTimer + PAUSE LoopB Pacer Cave (x64, NO Present hook)
     if (rLoopB && iat.pQpcRva && iat.pSleepRva) {
         LARGE_INTEGER qf{}, qn{};
         QueryPerformanceFrequency(&qf);
@@ -385,35 +443,66 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         uint64_t initLeaseQpc = proof.computeInitialLeaseQpc(static_cast<uint64_t>(qn.QuadPart),
                                                              static_cast<uint64_t>(qf.QuadPart));
 
+        if (rPresentBuf) {
+            uint8_t pb[6]{};
+            if (ReadMem(hp, base + rPresentBuf, pb, 6) && pb[0] == 0xE8 && pb[5] == 0x90) {
+                static constexpr uint8_t origPres[6] = { 0x45, 0x33, 0xC0, 0xFF, 0x50, 0x40 };
+                PatchVerified(hp, base, rPresentBuf, origPres, 6, nullptr);
+            }
+        }
+
         uint8_t curCall[6]{};
         ReadMem(hp, base + rLoopB, curCall, 6);
         uintptr_t existingCave = 0;
+        uintptr_t legacyCave = 0;
+        bool legacyIsCrm6 = false;
         if (curCall[0] == 0xE8) {
             int32_t rel = *reinterpret_cast<int32_t*>(curCall + 1);
             uintptr_t cand = base + rLoopB + 5 + static_cast<int64_t>(rel);
             uint32_t mag = 0;
-            if (cand >= 0x60 && ReadMem(hp, cand - 0x60, &mag, 4) && mag == caveMagic) {
-                existingCave = cand - 0x60;
+            if (cand >= 0x80 && ReadMem(hp, cand - 0x80, &mag, 4)) {
+                if (mag == caveMagic) existingCave = cand - 0x80;
+                else if (mag == kCaveMagicCrm64 || mag == kCaveMagicCrm63 || mag == kCaveMagicCrm62 ||
+                         mag == kCaveMagicCrm61 || mag == kCaveMagicCrm6) {
+                    legacyCave = cand - 0x80;
+                    legacyIsCrm6 = true;
+                }
+            }
+            if (!existingCave && !legacyCave && cand >= 0x60 && ReadMem(hp, cand - 0x60, &mag, 4) &&
+                (mag == kCaveMagicCrm5 || mag == kCaveMagicV24 || mag == kCaveMagicCrm4)) {
+                legacyCave = cand - 0x60;
             }
         }
 
+        bool forceSpin = (sess && sess->forceSpinPacer);
         if (existingCave) {
             uint32_t newFps = targetFps;
             SIZE_T bw = 0;
             runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x04), &newFps, 4, &bw);
             runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x08), &ticks, 8, &bw);
             runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x50), &initLeaseQpc, 8, &bw);
-            FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(existingCave), 0x60);
+            uint64_t curH = 0;
+            if (ReadMem(hp, existingCave + 0x58, &curH, 8)) {
+                if (forceSpin && curH != 0) {
+                    uint64_t z = 0;
+                    runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &z, 8, &bw);
+                } else if (!forceSpin && curH == 0) {
+                    uint64_t newH = CreateHighResRemoteTimer(hp);
+                    if (newH) runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &newH, 8, &bw);
+                }
+            }
+            FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(existingCave), 0x80);
             if (sess) sess->caveBase = existingCave;
             ++report.okCount;
             report.pacerOk = true;
-        } else if (curCall[0] == 0xFF && curCall[1] == 0x15) {
+        } else if (legacyCave || (curCall[0] == 0xFF && curCall[1] == 0x15)) {
             uintptr_t caveBase = AllocNearModule(hp, base + rLoopB, 4096);
             if (!caveBase) {
                 ++report.failCount;
             } else {
-                auto cave = BuildX64Cave(targetFps, ticks, base + iat.pQpcRva, base + iat.pSleepRva, proof);
-                if (cave.size() < 0x60) {
+                Crm6TimerBindings tb = PrepareCrm6Timers(hp, targetPid, true, static_cast<uint64_t>(qf.QuadPart), forceSpin);
+                auto cave = BuildX64Cave(targetFps, ticks, base + iat.pQpcRva, base + iat.pSleepRva, tb, 0u, proof);
+                if (cave.size() < 0x400) {
                     ++report.failCount;
                 } else {
                     memcpy(cave.data() + 0x50, &initLeaseQpc, 8);
@@ -424,7 +513,7 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
                     } else {
                         FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(caveBase), cave.size());
                         if (sess) sess->caveBase = caveBase;
-                        int64_t rel64 = static_cast<int64_t>(caveBase + 0x60) - static_cast<int64_t>(base + rLoopB + 5);
+                        int64_t rel64 = static_cast<int64_t>(caveBase + 0x80) - static_cast<int64_t>(base + rLoopB + 5);
                         if (rel64 < INT32_MIN || rel64 > INT32_MAX) {
                             ++report.failCount;
                         } else {
@@ -432,6 +521,14 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
                             uint8_t hook[6] = { 0xE8, 0, 0, 0, 0, 0x90 };
                             memcpy(hook + 1, &rel32, 4);
                             report.pacerOk = ApplyPatchLogged(hp, base, rLoopB, hook, 6, report, sess);
+                            if (report.pacerOk && legacyCave) {
+                                uint64_t zeroTicks = 0;
+                                runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x08), &zeroTicks, 8, &bw);
+                                if (legacyIsCrm6) {
+                                    uint32_t zeroPres = 0;
+                                    runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x60), &zeroPres, 4, &bw);
+                                }
+                            }
                         }
                     }
                 }

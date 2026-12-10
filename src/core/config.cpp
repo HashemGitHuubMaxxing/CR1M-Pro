@@ -53,6 +53,11 @@ ModConfig LoadConfig() {
                 if (vu == "ASK" || vu == "YES" || vu == "NO") cfg.autoVrr = vu;
             } else if (k == "LANGUAGE" || k == "LANG") {
                 if (vu == "AUTO" || vu == "EN" || vu == "RU") cfg.language = vu;
+            } else if (k == "DISPLAYPIPELINE" || k == "DISPLAY_PIPELINE") {
+                if (vu == "AUTO" || vu == "FLIP" || vu == "OS_UPGRADE") cfg.displayPipeline = vu;
+                else if (vu == "OS") cfg.displayPipeline = "OS_UPGRADE";
+            } else if (k == "PACERMODE" || k == "PACER_MODE") {
+                if (vu == "AUTO" || vu == "HYBRID" || vu == "SPIN") cfg.pacerMode = vu;
             }
         }
         break;

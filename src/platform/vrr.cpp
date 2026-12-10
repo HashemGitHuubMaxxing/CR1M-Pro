@@ -6,6 +6,7 @@
 #include "cr1m/hwid.hpp"
 #include "cr1m/i18n.hpp"
 #include "cr1m/util.hpp"
+#include "cr1m/win_runtime.hpp"
 #include <dxgi1_6.h>
 #include <shellapi.h>
 #include <algorithm>
@@ -43,24 +44,25 @@ struct NvDrsSettingV1 {
 };
 #pragma pack(pop)
 
-std::wstring ReadWinVrrReg() {
-    HKEY hk = NULL;
-    std::wstring res;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
-                      0, KEY_READ, &hk) == ERROR_SUCCESS) {
-        wchar_t buf[1024]{};
-        DWORD sz = sizeof(buf) - sizeof(wchar_t);
-        if (RegQueryValueExW(hk, L"DirectXUserGlobalSettings", NULL, NULL,
-                             reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS) {
-            res = buf;
+size_t FindDxTokenCaseInsensitive(const std::wstring& cur, const std::wstring& keyEq) {
+    if (keyEq.empty() || cur.size() < keyEq.size()) return std::wstring::npos;
+    for (size_t i = 0; i + keyEq.size() <= cur.size(); ++i) {
+        if (i > 0 && cur[i - 1] != L';') continue;
+        bool match = true;
+        for (size_t j = 0; j < keyEq.size(); ++j) {
+            wchar_t a = cur[i + j];
+            wchar_t b = keyEq[j];
+            if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
+            if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
+            if (a != b) { match = false; break; }
         }
-        RegCloseKey(hk);
+        if (match) return i;
     }
-    return res;
+    return std::wstring::npos;
 }
 
 void EnsureDxToken(std::wstring& cur, const std::wstring& key, const std::wstring& val) {
-    size_t pos = cur.find(key + L"=");
+    size_t pos = FindDxTokenCaseInsensitive(cur, key + L"=");
     if (pos != std::wstring::npos) {
         size_t end = cur.find(L';', pos);
         if (end != std::wstring::npos) cur.replace(pos, end - pos + 1, key + L"=" + val + L";");
@@ -72,7 +74,7 @@ void EnsureDxToken(std::wstring& cur, const std::wstring& key, const std::wstrin
 }
 
 void SetOrAddDxPref(std::wstring& cur, const std::wstring& key, const std::wstring& val, bool keepNonZero) {
-    size_t pos = cur.find(key + L"=");
+    size_t pos = FindDxTokenCaseInsensitive(cur, key + L"=");
     if (pos != std::wstring::npos) {
         size_t valStart = pos + key.size() + 1;
         size_t end = cur.find(L';', valStart);
@@ -88,10 +90,14 @@ void SetOrAddDxPref(std::wstring& cur, const std::wstring& key, const std::wstri
     }
 }
 
-bool EnableWinVrrReg() {
+bool EnableWinVrrReg(bool allowSwapEffectUpgrade = false, bool fillSwapOnlyIfMissing = false) {
     std::wstring cur = ReadWinVrrReg();
     EnsureDxToken(cur, L"VRROptimizeEnable", L"1");
-    EnsureDxToken(cur, L"SwapEffectUpgradeEnable", L"1");
+    if (allowSwapEffectUpgrade && IsWin11_22H2OrGreater()) {
+        if (!fillSwapOnlyIfMissing || InspectSwapEffectToken(cur) == SwapTokenState::Missing) {
+            SetOrAddSwapEffectEnable(cur);
+        }
+    }
 
     HKEY hk = NULL;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
@@ -105,8 +111,11 @@ bool EnableWinVrrReg() {
     return r == ERROR_SUCCESS;
 }
 
-void CheckOrSetAdlxFreeSync(bool applyEnable, bool& outSupported, bool& outEnabled, bool& outChecked) {
+void CheckOrSetAdlxFreeSync(bool applyEnable, bool& outSupported, bool& outEnabled, bool& outChecked,
+                            int* outSupportedCount = nullptr, int* outEnabledCount = nullptr) {
     outChecked = false; outSupported = false; outEnabled = false;
+    if (outSupportedCount) *outSupportedCount = 0;
+    if (outEnabledCount) *outEnabledCount = 0;
     HMODULE adlx = LoadLibraryW(L"amdadlx64.dll");
     if (!adlx) return;
     using FnQVer = int (*)(uint64_t*, const char**);
@@ -118,6 +127,7 @@ void CheckOrSetAdlxFreeSync(bool applyEnable, bool& outSupported, bool& outEnabl
     uint64_t ver = 0; const char* vs = nullptr; void* sys = nullptr;
     if (qv && init && qv(&ver, &vs) == 0 && init(ver, &sys) == 0 && sys) {
         outChecked = true;
+        int supCount = 0, enCount = 0;
         void** sysVtbl = *reinterpret_cast<void***>(sys);
         void* dispSvc = nullptr;
         if (reinterpret_cast<FnAdlxGetDispSvc>(sysVtbl[3])(sys, &dispSvc) == 0 && dispSvc) {
@@ -137,12 +147,12 @@ void CheckOrSetAdlxFreeSync(bool applyEnable, bool& outSupported, bool& outEnabl
                             reinterpret_cast<FnAdlxBoolPtr>(fsVtbl[3])(fs, &sup);
                             reinterpret_cast<FnAdlxBoolPtr>(fsVtbl[4])(fs, &en);
                             if (sup) {
-                                outSupported = true;
+                                ++supCount;
                                 if (applyEnable && !en) {
                                     reinterpret_cast<FnAdlxSetBool>(fsVtbl[5])(fs, 1);
                                     reinterpret_cast<FnAdlxBoolPtr>(fsVtbl[4])(fs, &en);
                                 }
-                                if (en) outEnabled = true;
+                                if (en) ++enCount;
                             }
                             reinterpret_cast<FnAdlxRelease>(fsVtbl[1])(fs);
                         }
@@ -153,6 +163,10 @@ void CheckOrSetAdlxFreeSync(bool applyEnable, bool& outSupported, bool& outEnabl
             }
             reinterpret_cast<FnAdlxRelease>(dsVtbl[1])(dispSvc);
         }
+        outSupported = (supCount > 0);
+        outEnabled = (supCount > 0 && enCount == supCount);
+        if (outSupportedCount) *outSupportedCount = supCount;
+        if (outEnabledCount) *outEnabledCount = enCount;
         if (term) term();
     }
     FreeLibrary(adlx);
@@ -227,14 +241,15 @@ bool IsIgpuAdapter(UINT vendorId, uint64_t vramMb, const std::string& upperName)
         if (upperName.find("RX ") != std::string::npos || upperName.find("PRO ") != std::string::npos) {
             return false;
         }
-        if (vramMb <= 2048) return true;
         static const char* kApuHints[] = {
             "610M", "660M", "680M", "740M", "760M",
-            "780M", "880M", "890M", "GRAPHICS", "VEGA"
+            "780M", "880M", "890M", "8050S", "8060S", "GRAPHICS"
         };
         for (const char* hint : kApuHints) {
             if (upperName.find(hint) != std::string::npos) return true;
         }
+        if (vramMb >= 4096) return false;
+        if (vramMb <= 2048 || upperName.find("VEGA") != std::string::npos) return true;
         return false;
     }
     return vramMb <= 1024;
@@ -257,15 +272,44 @@ void DetectDeviceTopology(VrrAuditResult& vr) {
     bool hasIgpu = false, hasDgpu = false;
     bool primaryOnIgpu = false, primaryOnDgpu = false;
     bool hasMobileGpuName = false;
+    uint32_t bestDgpuVendor = 0, bestAnyVendor = 0;
+    uint64_t bestDgpuVram = 0, bestAnyVram = 0;
 
-    IDXGIFactory6* f6 = nullptr;
-    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f6)))) {
-        BOOL tearing = FALSE;
-        f6->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing));
-        vr.dxgiAllowTearing = (tearing != FALSE);
+    IDXGIFactory1* f1 = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f1))) && f1) {
+        IDXGIFactory6* f6 = nullptr;
+        if (SUCCEEDED(f1->QueryInterface(IID_PPV_ARGS(&f6))) && f6) {
+            BOOL tearing = FALSE;
+            if (SUCCEEDED(f6->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing)))) {
+                vr.dxgiAllowTearing = (tearing != FALSE);
+            }
+            for (UINT hp = 0; ; ++hp) {
+                IDXGIAdapter1* hpAd = nullptr;
+                if (f6->EnumAdapterByGpuPreference(hp, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&hpAd)) == DXGI_ERROR_NOT_FOUND) break;
+                if (!hpAd) break;
+                DXGI_ADAPTER_DESC1 hd{};
+                if (SUCCEEDED(hpAd->GetDesc1(&hd)) && hd.VendorId != 0x1414 && !(hd.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                    vr.renderVendorId = hd.VendorId;
+                    hpAd->Release();
+                    break;
+                }
+                hpAd->Release();
+            }
+            f6->Release();
+        } else {
+            IDXGIFactory5* f5 = nullptr;
+            if (SUCCEEDED(f1->QueryInterface(IID_PPV_ARGS(&f5))) && f5) {
+                BOOL tearing = FALSE;
+                if (SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing)))) {
+                    vr.dxgiAllowTearing = (tearing != FALSE);
+                }
+                f5->Release();
+            }
+        }
+
         for (UINT i = 0; ; ++i) {
             IDXGIAdapter1* ad = nullptr;
-            if (f6->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
+            if (f1->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
             DXGI_ADAPTER_DESC1 d{};
             ad->GetDesc1(&d);
             if (d.VendorId != 0x1414 && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
@@ -275,12 +319,23 @@ void DetectDeviceTopology(VrrAuditResult& vr) {
                 bool isIgpu = IsIgpuAdapter(d.VendorId, vramMb, up);
 
                 if (d.VendorId == 0x10DE) vr.hasNvidiaGpu = true;
-                if (d.VendorId == 0x1002) vr.hasAmdGpu = true;
+                if (d.VendorId == 0x1002) {
+                    vr.hasAmdGpu = true;
+                    if (!isIgpu) vr.hasAmdDgpu = true;
+                }
                 if (up.find("LAPTOP") != std::string::npos || up.find("MOBILE") != std::string::npos ||
                     up.find("MAX-Q") != std::string::npos) {
                     hasMobileGpuName = true;
                 }
                 if (isIgpu) hasIgpu = true; else hasDgpu = true;
+                if (!isIgpu && (bestDgpuVendor == 0 || vramMb > bestDgpuVram)) {
+                    bestDgpuVendor = d.VendorId;
+                    bestDgpuVram = vramMb;
+                }
+                if (bestAnyVendor == 0 || vramMb > bestAnyVram) {
+                    bestAnyVendor = d.VendorId;
+                    bestAnyVram = vramMb;
+                }
 
                 bool ownsPrimary = false;
                 for (UINT j = 0; ; ++j) {
@@ -297,6 +352,7 @@ void DetectDeviceTopology(VrrAuditResult& vr) {
                 }
                 if (ownsPrimary) {
                     vr.primaryAdapterVendorId = d.VendorId;
+                    vr.primaryIsAmd = (d.VendorId == 0x1002u);
                     if (isIgpu) primaryOnIgpu = true; else primaryOnDgpu = true;
                 }
 
@@ -305,7 +361,10 @@ void DetectDeviceTopology(VrrAuditResult& vr) {
             }
             ad->Release();
         }
-        f6->Release();
+        f1->Release();
+    }
+    if (vr.renderVendorId == 0) {
+        vr.renderVendorId = bestDgpuVendor ? bestDgpuVendor : bestAnyVendor;
     }
 
     vr.isLaptop = chassisKnown ? chassisPortable : (hasBattery || hasMobileGpuName);
@@ -532,6 +591,210 @@ bool OpenGpuControlPanel(bool preferNvidia, bool preferAmd) {
 
 } // namespace
 
+bool GetWindowsVersionBuild(uint32_t& outMajor, uint32_t& outBuild) {
+    outMajor = 0; outBuild = 0;
+    using FnRtlGetVersion = LONG (WINAPI*)(PRTL_OSVERSIONINFOW);
+    HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
+    if (hNt) {
+        auto pRtl = reinterpret_cast<FnRtlGetVersion>(GetProcAddress(hNt, "RtlGetVersion"));
+        if (pRtl) {
+            RTL_OSVERSIONINFOW vi{};
+            vi.dwOSVersionInfoSize = sizeof(vi);
+            if (pRtl(&vi) == 0) {
+                outMajor = static_cast<uint32_t>(vi.dwMajorVersion);
+                outBuild = static_cast<uint32_t>(vi.dwBuildNumber);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool IsWin11_22H2OrGreater() {
+    uint32_t maj = 0, bld = 0;
+    if (!GetWindowsVersionBuild(maj, bld)) return false;
+    return (maj > 10u) || (maj == 10u && bld >= 22621u);
+}
+
+bool IsOsFlipEffectivelyEnabled(SwapTokenState exeSwap, SwapTokenState globalSwap) {
+    return (exeSwap == SwapTokenState::Enabled) ||
+           (exeSwap == SwapTokenState::Missing && globalSwap == SwapTokenState::Enabled);
+}
+
+SwapTokenState InspectSwapEffectToken(const std::wstring& regVal) {
+    const std::wstring keyEq = L"SwapEffectUpgradeEnable=";
+    size_t pos = FindDxTokenCaseInsensitive(regVal, keyEq);
+    if (pos == std::wstring::npos) return SwapTokenState::Missing;
+    size_t valStart = pos + keyEq.size();
+    size_t end = regVal.find(L';', valStart);
+    std::wstring raw = (end != std::wstring::npos) ? regVal.substr(valStart, end - valStart) : regVal.substr(valStart);
+    if (raw.empty()) return SwapTokenState::Missing;
+    wchar_t* endPtr = nullptr;
+    unsigned long num = std::wcstoul(raw.c_str(), &endPtr, 10);
+    if (endPtr == raw.c_str()) return SwapTokenState::Missing;
+    return ((num & 1UL) != 0UL) ? SwapTokenState::Enabled : SwapTokenState::Disabled;
+}
+
+void SetOrAddSwapEffectEnable(std::wstring& cur) {
+    if (InspectSwapEffectToken(cur) == SwapTokenState::Enabled) return;
+    const std::wstring keyEq = L"SwapEffectUpgradeEnable=";
+    size_t pos = FindDxTokenCaseInsensitive(cur, keyEq);
+    if (pos != std::wstring::npos) {
+        size_t end = cur.find(L';', pos);
+        if (end != std::wstring::npos) cur.replace(pos, end - pos + 1, keyEq + L"1;");
+        else cur.replace(pos, cur.size() - pos, keyEq + L"1;");
+    } else {
+        if (!cur.empty() && cur.back() != L';') cur += L";";
+        cur += keyEq + L"1;";
+    }
+}
+
+DisplayPipelinePlan ResolveDisplayPipelinePolicy(const PipelinePolicyInput& in) {
+    DisplayPipelinePlan p{};
+    p.win11OsFlipSupported = (in.osMajor > 10u) || (in.osMajor == 10u && in.osBuild >= 22621u);
+    p.isNvidiaRenderTarget = (in.renderVendorId == 0x10DEu);
+    p.isAmdRenderTarget    = (in.renderVendorId == 0x1002u) ||
+                             (!p.isNvidiaRenderTarget && in.renderVendorId == 0u && in.liveUmd == UmdVendor::Amd);
+
+    p.probeAdlx = in.hasAmdGpu && (p.isAmdRenderTarget || in.primaryVendorId == 0x1002u);
+    p.showInteractivePipelineToggle = p.win11OsFlipSupported && p.isAmdRenderTarget;
+
+    std::string req = !in.sessionPipelineOverride.empty() ? in.sessionPipelineOverride : in.cfgPipeline;
+    if (req != "FLIP" && req != "OS_UPGRADE") req = "AUTO";
+
+    PipelineMode desired = PipelineMode::FlipRWin10;
+    if (req == "FLIP") {
+        desired = PipelineMode::FlipRWin10;
+        p.policyReason = "override_flip";
+    } else if (req == "OS_UPGRADE") {
+        if (p.win11OsFlipSupported) {
+            desired = PipelineMode::OsFlipUpgrade;
+            p.policyReason = "override_os";
+        } else {
+            desired = PipelineMode::FlipRWin10;
+            p.policyReason = "clamped_pre_22h2";
+        }
+    } else {
+        if (p.win11OsFlipSupported && p.isAmdRenderTarget) {
+            desired = PipelineMode::OsFlipUpgrade;
+            p.policyReason = "auto_amd_os";
+        } else {
+            desired = PipelineMode::FlipRWin10;
+            p.policyReason = "auto_flip";
+        }
+    }
+
+    p.allowSwapEffectUpgradeWrite = (desired == PipelineMode::OsFlipUpgrade && p.win11OsFlipSupported);
+    p.promptGlobalSwapEnable = p.allowSwapEffectUpgradeWrite && (in.globalSwapBefore == SwapTokenState::Disabled);
+
+    if (desired == PipelineMode::OsFlipUpgrade) {
+        if (in.osFlipConfirmedActive) {
+            p.effectivePipeline = PipelineMode::OsFlipUpgrade;
+            p.skipWin10Patch = true;
+        } else {
+            p.effectivePipeline = PipelineMode::FlipRWin10;
+            p.skipWin10Patch = false;
+            p.policyReason = "fallback_reg_blocked";
+        }
+    } else {
+        p.effectivePipeline = PipelineMode::FlipRWin10;
+        p.skipWin10Patch = false;
+    }
+
+    if (in.isAttached) {
+        if (p.isNvidiaRenderTarget && in.liveUmd == UmdVendor::Amd) {
+            p.gpuMismatchNeedsRelaunch = true;
+            p.needsCleanRelaunch = true;
+            p.relaunchReason = "gpu_mismatch";
+        } else if (p.effectivePipeline == PipelineMode::OsFlipUpgrade) {
+            if (in.liveWin10AlreadyPatched) {
+                p.needsCleanRelaunch = true;
+                p.relaunchReason = "legacy_patched";
+            } else if (!IsOsFlipEffectivelyEnabled(in.exeSwapBefore, in.globalSwapBefore)) {
+                p.needsCleanRelaunch = true;
+                p.relaunchReason = "swap_not_set";
+            }
+        }
+    }
+
+    return p;
+}
+
+std::wstring ReadWinVrrReg() {
+    HKEY hk = NULL;
+    std::wstring res;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
+                      0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        wchar_t buf[1024]{};
+        DWORD sz = sizeof(buf) - sizeof(wchar_t);
+        if (RegQueryValueExW(hk, L"DirectXUserGlobalSettings", NULL, NULL,
+                             reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS) {
+            res = buf;
+        }
+        RegCloseKey(hk);
+    }
+    return res;
+}
+
+std::wstring ReadExeGpuPreferences(const std::wstring& exePath) {
+    std::wstring res;
+    if (exePath.empty()) return res;
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
+                      0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        wchar_t buf[1024]{};
+        DWORD sz = sizeof(buf) - sizeof(wchar_t);
+        if (RegQueryValueExW(hk, exePath.c_str(), NULL, NULL,
+                             reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS) {
+            res = buf;
+        }
+        RegCloseKey(hk);
+    }
+    return res;
+}
+
+UmdVendor ClassifyUmdModuleName(const std::wstring& modName) {
+    if (modName.empty()) return UmdVendor::Unknown;
+    static const wchar_t* kNvPrefixes[] = { L"nvwgf2um", L"nvldumd" };
+    for (const wchar_t* p : kNvPrefixes) {
+        size_t len = wcslen(p);
+        if (modName.size() >= len && _wcsnicmp(modName.c_str(), p, len) == 0) return UmdVendor::Nvidia;
+    }
+    static const wchar_t* kAmdPrefixes[] = { L"amdxx", L"atidxx", L"aticfx", L"amdxc" };
+    for (const wchar_t* p : kAmdPrefixes) {
+        size_t len = wcslen(p);
+        if (modName.size() >= len && _wcsnicmp(modName.c_str(), p, len) == 0) return UmdVendor::Amd;
+    }
+    static const wchar_t* kIntelPrefixes[] = { L"igd10", L"igdumdim" };
+    for (const wchar_t* p : kIntelPrefixes) {
+        size_t len = wcslen(p);
+        if (modName.size() >= len && _wcsnicmp(modName.c_str(), p, len) == 0) return UmdVendor::Intel;
+    }
+    return UmdVendor::Unknown;
+}
+
+UmdVendor DetectProcessLoadedUmdVendor(DWORD pid) {
+    if (pid == 0) return UmdVendor::Unknown;
+    HANDLE hSnap = runtime::DynCreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (hSnap == INVALID_HANDLE_VALUE) return UmdVendor::Unknown;
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    bool hasNv = false, hasAmd = false, hasIntel = false;
+    if (runtime::DynModule32FirstW(hSnap, &me)) {
+        do {
+            UmdVendor v = ClassifyUmdModuleName(me.szModule);
+            if (v == UmdVendor::Nvidia) hasNv = true;
+            else if (v == UmdVendor::Amd) hasAmd = true;
+            else if (v == UmdVendor::Intel) hasIntel = true;
+        } while (runtime::DynModule32NextW(hSnap, &me));
+    }
+    CloseHandle(hSnap);
+    if (hasNv) return UmdVendor::Nvidia;
+    if (hasAmd) return UmdVendor::Amd;
+    if (hasIntel) return UmdVendor::Intel;
+    return UmdVendor::Unknown;
+}
+
 EdidVrrCaps ParseEdidVrrCapabilities(std::span<const uint8_t> edid, bool isDigitalVrrCapableLink) {
     EdidVrrCaps out{};
     if (edid.size() < 128u) return out;
@@ -652,7 +915,8 @@ int ComputeSafeTargetFps(const ModConfig& cfg, int monitorHz) {
     return 120;
 }
 
-bool EnsureExeGpuPreferences(const std::wstring& exePath) {
+bool EnsureExeGpuPreferences(const std::wstring& exePath, bool allowSwapEffectUpgrade,
+                             SwapTokenState* outSwapBefore) {
     if (exePath.empty()) return false;
     HKEY hk = NULL;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
@@ -666,10 +930,13 @@ bool EnsureExeGpuPreferences(const std::wstring& exePath) {
     if (RegQueryValueExW(hk, exePath.c_str(), NULL, NULL, reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS) {
         cur = buf;
     }
+    if (outSwapBefore) *outSwapBefore = InspectSwapEffectToken(cur);
     std::wstring orig = cur;
 
     SetOrAddDxPref(cur, L"GpuPreference", L"2", false);
-    SetOrAddDxPref(cur, L"SwapEffectUpgradeEnable", L"1", false);
+    if (allowSwapEffectUpgrade && IsWin11_22H2OrGreater()) {
+        SetOrAddSwapEffectEnable(cur);
+    }
     SetOrAddDxPref(cur, L"VRROptimizeEnable", L"1", false);
 
     bool ok = true;
@@ -687,13 +954,40 @@ VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const 
     if (!proof.isValid()) return vr;
 
     DetectDeviceTopology(vr);
+    GetWindowsVersionBuild(vr.osMajor, vr.osBuild);
+    vr.isWin11 = (vr.osMajor > 10u) || (vr.osMajor == 10u && vr.osBuild >= 22621u);
     vr.primaryVrrHardwareKnown = QueryPrimaryDisplayEdidVrr(vr.primaryDisplayName, vr.primaryEdidVrr);
 
     std::wstring winReg = ReadWinVrrReg();
-    vr.winVrrRegEnabled = (winReg.find(L"VRROptimizeEnable=1") != std::wstring::npos);
+    vr.winVrrRegEnabled = (FindDxTokenCaseInsensitive(winReg, L"VRROptimizeEnable=1") != std::wstring::npos);
+    vr.globalSwapBefore = InspectSwapEffectToken(winReg);
 
-    if (vr.hasAmdGpu) {
-        CheckOrSetAdlxFreeSync(false, vr.adlxFreeSyncSupported, vr.adlxFreeSyncEnabled, vr.adlxChecked);
+    PipelinePolicyInput pin{};
+    pin.osMajor = vr.osMajor;
+    pin.osBuild = vr.osBuild;
+    pin.renderVendorId = vr.renderVendorId;
+    pin.primaryVendorId = vr.primaryAdapterVendorId;
+    pin.hasNvidiaGpu = vr.hasNvidiaGpu;
+    pin.hasAmdGpu = vr.hasAmdGpu;
+    pin.hasAmdDgpu = vr.hasAmdDgpu;
+    pin.isHybridIgpuDisplay = vr.isHybridIgpuDisplay;
+    pin.cfgPipeline = cfg.displayPipeline;
+    pin.globalSwapBefore = vr.globalSwapBefore;
+    pin.exeSwapBefore = SwapTokenState::Missing;
+    pin.osFlipConfirmedActive = true;
+    vr.preflightPlan = ResolveDisplayPipelinePolicy(pin);
+    vr.useOsFlipUpgrade = (vr.preflightPlan.effectivePipeline == PipelineMode::OsFlipUpgrade);
+
+    if (vr.preflightPlan.allowSwapEffectUpgradeWrite && vr.globalSwapBefore == SwapTokenState::Missing) {
+        if (EnableWinVrrReg(true, true)) {
+            winReg = ReadWinVrrReg();
+            vr.winVrrRegEnabled = (FindDxTokenCaseInsensitive(winReg, L"VRROptimizeEnable=1") != std::wstring::npos);
+        }
+    }
+
+    if (vr.preflightPlan.probeAdlx) {
+        CheckOrSetAdlxFreeSync(false, vr.adlxFreeSyncSupported, vr.adlxFreeSyncEnabled, vr.adlxChecked,
+                               &vr.adlxSupportedCount, &vr.adlxEnabledCount);
     }
     if (vr.hasNvidiaGpu) {
         CheckOrSetNvDrsGsync(0, vr.nvDrsChecked, vr.nvVrrMode);
@@ -714,11 +1008,12 @@ VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const 
 
     bool vrrCapableOrUnknown = (!vr.primaryVrrHardwareKnown || vr.primaryVrrHardwareSupported);
     bool winOff = !vr.winVrrRegEnabled;
+    bool amdGlobalSwapOff = vr.preflightPlan.promptGlobalSwapEnable;
     bool amdOff = (primaryIsAmd && vr.adlxChecked && vr.adlxFreeSyncSupported && !vr.adlxFreeSyncEnabled);
     bool amdNeedManual = (primaryIsAmd && vr.primaryVrrHardwareSupported && !vr.adlxChecked);
     bool nvOff  = (primaryIsNvidia && vr.nvDrsChecked && vrrCapableOrUnknown && vr.nvVrrMode < 2u);
     vr.manualControlPanelNeeded = (amdNeedManual || nvOff);
-    vr.needsPrompt = (winOff || amdOff || amdNeedManual || nvOff);
+    vr.needsPrompt = (winOff || amdGlobalSwapOff || amdOff || amdNeedManual || nvOff);
 
     ConPrint(TR("  [2/5] System & GPU Topology : ", "  [2/5] \xD0\xA3\xD1\x81\xD1\x82\xD1\x80\xD0\xBE\xD0\xB9\xD1\x81\xD1\x82\xD0\xB2\xD0\xBE \xD0\xB8 GPU      : ") +
              vr.topologySummary + "\n");
@@ -769,6 +1064,10 @@ VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const 
             SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
             ConPrint(TR("\n  [!] TIP: Your primary display supports VRR. Enable VRR / FreeSync / G-SYNC for maximum smoothness.\n",
                         "\n  [!] \xD0\xA1\xD0\x9E\xD0\x92\xD0\x95\xD0\xA2: \xD0\x92\xD0\xB0\xD1\x88 \xD1\x8D\xD0\xBA\xD1\x80\xD0\xB0\xD0\xBD \xD0\xBF\xD0\xBE\xD0\xB4\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6\xD0\xB8\xD0\xB2\xD0\xB0\xD0\xB5\xD1\x82 VRR. \xD0\x92\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB8\xD1\x82\xD0\xB5 VRR / FreeSync / G-SYNC.\n"));
+            if (amdGlobalSwapOff) {
+                ConPrint(TR("      Windows 11 'Optimizations for windowed games' is OFF globally (recommended ON for AMD FreeSync).\n",
+                            "      \xD0\x92 Windows 11 \xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB5\xD0\xBD\xD0\xB0 \xD0\xBE\xD0\xBF\xD1\x86\xD0\xB8\xD1\x8F \xC2\xAB\xD0\x9E\xD0\xBF\xD1\x82\xD0\xB8\xD0\xBC\xD0\xB8\xD0\xB7\xD0\xB0\xD1\x86\xD0\xB8\xD1\x8F \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB8\xD0\xB3\xD1\x80 \xD0\xB2 \xD0\xBE\xD0\xBA\xD0\xBE\xD0\xBD\xD0\xBD\xD0\xBE\xD0\xBC \xD1\x80\xD0\xB5\xD0\xB6\xD0\xB8\xD0\xBC\xD0\xB5\xC2\xBB (\xD1\x80\xD0\xB5\xD0\xBA\xD0\xBE\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB4\xD1\x83\xD0\xB5\xD1\x82\xD1\x81\xD1\x8F \xD0\x92\xD0\x9A\xD0\x9B \xD0\xB4\xD0\xBB\xD1\x8F AMD FreeSync).\n"));
+            }
             if (nvOff) {
                 ConPrint(TR("      NVIDIA App: System -> Displays -> G-SYNC (Enable for Windowed and Fullscreen)\n",
                             "      NVIDIA App: \xD0\xA1\xD0\xB8\xD1\x81\xD1\x82\xD0\xB5\xD0\xBC\xD0\xB0 -> \xD0\x94\xD0\xB8\xD1\x81\xD0\xBF\xD0\xBB\xD0\xB5\xD0\xB8 -> G-SYNC (\xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBE\xD0\xBA\xD0\xBD\xD0\xB0 \xD0\xB8 \xD0\xBF\xD0\xBE\xD0\xBB\xD0\xBD\xD0\xBE\xD0\xB3\xD0\xBE \xD1\x8D\xD0\xBA\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB0)\n"));
@@ -791,8 +1090,13 @@ VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const 
             }
         }
         if (doEnable) {
-            if (winOff) vr.winVrrRegEnabled = EnableWinVrrReg();
-            if (amdOff) CheckOrSetAdlxFreeSync(true, vr.adlxFreeSyncSupported, vr.adlxFreeSyncEnabled, vr.adlxChecked);
+            if (winOff || amdGlobalSwapOff) {
+                if (EnableWinVrrReg(vr.preflightPlan.allowSwapEffectUpgradeWrite, false)) vr.winVrrRegEnabled = true;
+            }
+            if (amdOff) {
+                CheckOrSetAdlxFreeSync(true, vr.adlxFreeSyncSupported, vr.adlxFreeSyncEnabled, vr.adlxChecked,
+                                       &vr.adlxSupportedCount, &vr.adlxEnabledCount);
+            }
             if (nvOff)  CheckOrSetNvDrsGsync(1, vr.nvDrsChecked, vr.nvVrrMode);
             SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
             ConPrint(TR("  [+] VRR / FreeSync / G-SYNC optimizations applied!\n",

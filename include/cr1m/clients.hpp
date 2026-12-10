@@ -27,8 +27,16 @@ struct ClientInventory {
 
 DWORD           FindWotbPid(const std::string& storeFilter = "AUTO", DWORD ignorePid = 0);
 ClientInventory DiscoverClients();
-bool            LaunchSpecificStore(const std::string& store, const ClientInventory& inv);
+bool            CanLaunchStore(const std::string& store, const ClientInventory& inv,
+                               const std::wstring& fallbackExe = L"");
+bool            LaunchSpecificStore(const std::string& store, const ClientInventory& inv,
+                                    bool allowSwapEffectUpgrade = false,
+                                    bool* outRegOk = nullptr,
+                                    const std::wstring& fallbackExe = L"");
 std::string     SelectTargetClient(const ModConfig& cfg, const ClientInventory& inv, bool nonInteractive);
-void            TerminateAndRelaunchSteam(DWORD oldPid, HANDLE& hProc, const ClientInventory& inv);
+bool            TerminateAndRelaunchClient(const std::string& store, DWORD oldPid, HANDLE& hProc,
+                                           const ClientInventory& inv, bool allowSwapEffectUpgrade = false,
+                                           bool* outRegOk = nullptr,
+                                           const std::wstring& fallbackExe = L"");
 
 } // namespace cr1m

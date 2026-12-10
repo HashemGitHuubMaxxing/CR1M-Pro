@@ -54,7 +54,10 @@ bool FixSnapAbsX86(HANDLE hp, uintptr_t base, uint32_t movssRva, const RdataSlic
 
 } // namespace
 
-void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionState* sess) {
+void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionState* sess,
+                                         bool allowSwapEffectUpgrade,
+                                         SwapTokenState* outExeSwapBefore,
+                                         bool* outRegOk) {
     if (sess) {
         sess->origPriority = GetPriorityClass(hProc);
         if (!sess->origPriority) sess->origPriority = NORMAL_PRIORITY_CLASS;
@@ -77,7 +80,8 @@ void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionStat
     wchar_t exePath[MAX_PATH * 2]{};
     DWORD exeLen = static_cast<DWORD>(sizeof(exePath) / sizeof(exePath[0]));
     if (runtime::DynQueryFullProcessImageNameW(hProc, 0, exePath, &exeLen) && exeLen > 0) {
-        EnsureExeGpuPreferences(exePath);
+        bool regOk = EnsureExeGpuPreferences(exePath, allowSwapEffectUpgrade, outExeSwapBefore);
+        if (outRegOk) *outRegOk = regOk;
     }
 
     HKEY hkDvr = NULL;
@@ -88,21 +92,59 @@ void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionStat
         RegCloseKey(hkDvr);
     }
 
+    uintptr_t cefBase = 0, cefEnd = 0;
+    {
+        HANDLE hModSnap = runtime::DynCreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if (hModSnap != INVALID_HANDLE_VALUE) {
+            MODULEENTRY32W me{};
+            me.dwSize = sizeof(me);
+            if (runtime::DynModule32FirstW(hModSnap, &me)) {
+                do {
+                    if (_wcsicmp(me.szModule, L"libcef.dll") == 0) {
+                        cefBase = reinterpret_cast<uintptr_t>(me.modBaseAddr);
+                        cefEnd  = cefBase + static_cast<uintptr_t>(me.modBaseSize);
+                        break;
+                    }
+                } while (runtime::DynModule32NextW(hModSnap, &me));
+            }
+            CloseHandle(hModSnap);
+        }
+    }
+    using FnNtQit = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    FnNtQit pNtQit = nullptr;
+    if (HMODULE hNt = GetModuleHandleW(L"ntdll.dll")) {
+        pNtQit = reinterpret_cast<FnNtQit>(GetProcAddress(hNt, "NtQueryInformationThread"));
+    }
+
     HANDLE hSnap = runtime::DynCreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (hSnap != INVALID_HANDLE_VALUE) {
         THREADENTRY32 te{};
         te.dwSize = sizeof(te);
         DWORD mainTid = 0;
         uint64_t earliestCreate = UINT64_MAX;
+        struct TidCpu { DWORD tid; uint64_t cpu100ns; uint64_t create100ns; bool isCef; };
+        std::vector<TidCpu> tids;
         if (runtime::DynThread32First(hSnap, &te)) {
             do {
                 if (te.th32OwnerProcessID == pid) {
                     if (mainTid == 0) mainTid = te.th32ThreadID;
-                    HANDLE ht = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+                    HANDLE ht = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+                    if (!ht) ht = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
                     if (ht) {
                         FILETIME ftC{}, ftE{}, ftK{}, ftU{};
                         if (GetThreadTimes(ht, &ftC, &ftE, &ftK, &ftU)) {
                             uint64_t ct = (static_cast<uint64_t>(ftC.dwHighDateTime) << 32) | ftC.dwLowDateTime;
+                            uint64_t kt = (static_cast<uint64_t>(ftK.dwHighDateTime) << 32) | ftK.dwLowDateTime;
+                            uint64_t ut = (static_cast<uint64_t>(ftU.dwHighDateTime) << 32) | ftU.dwLowDateTime;
+                            bool isCef = false;
+                            if (pNtQit && cefBase != 0 && cefEnd > cefBase) {
+                                uintptr_t startAddr = 0;
+                                ULONG retLen = 0;
+                                if (pNtQit(ht, 9, &startAddr, sizeof(startAddr), &retLen) == 0) {
+                                    if (startAddr >= cefBase && startAddr < cefEnd) isCef = true;
+                                }
+                            }
+                            tids.push_back({ te.th32ThreadID, kt + ut, ct, isCef });
                             if (ct < earliestCreate) { earliestCreate = ct; mainTid = te.th32ThreadID; }
                         }
                         CloseHandle(ht);
@@ -111,6 +153,14 @@ void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionStat
             } while (runtime::DynThread32Next(hSnap, &te));
         }
         CloseHandle(hSnap);
+        DWORD renderTid = 0;
+        uint64_t bestCpu = 0;
+        for (const auto& tc : tids) {
+            if (tc.tid != mainTid && !tc.isCef && tc.cpu100ns > bestCpu) {
+                bestCpu = tc.cpu100ns;
+                renderTid = tc.tid;
+            }
+        }
         if (mainTid != 0) {
             HANDLE ht = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, mainTid);
             if (ht) {
@@ -118,6 +168,18 @@ void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionStat
                     sess->mainTid = mainTid;
                     int tp = GetThreadPriority(ht);
                     sess->origThreadPrio = (tp != THREAD_PRIORITY_ERROR_RETURN) ? tp : THREAD_PRIORITY_NORMAL;
+                }
+                SetThreadPriority(ht, THREAD_PRIORITY_HIGHEST);
+                CloseHandle(ht);
+            }
+        }
+        if (renderTid != 0 && renderTid != mainTid) {
+            HANDLE ht = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, renderTid);
+            if (ht) {
+                if (sess) {
+                    sess->renderTid = renderTid;
+                    int tp = GetThreadPriority(ht);
+                    sess->origRenderThreadPrio = (tp != THREAD_PRIORITY_ERROR_RETURN) ? tp : THREAD_PRIORITY_NORMAL;
                 }
                 SetThreadPriority(ht, THREAD_PRIORITY_HIGHEST);
                 CloseHandle(ht);
@@ -133,17 +195,23 @@ void RevertModEffects(ModSessionState& sess) {
         return;
     }
 
+    std::vector<std::pair<uintptr_t, size_t>> guardRanges;
+    for (const auto& b : sess.backups) {
+        guardRanges.push_back({ sess.baseAddr + b.rva, b.orig.size() });
+    }
     {
-        ScopedProcessFreeze freeze(sess.hProc);
+        ScopedProcessFreeze freeze(sess.hProc, sess.pid, sess.is64, guardRanges);
         if (sess.caveBase) {
             uint32_t fps60 = 60;
             uint64_t zeroTicks = 0;
             uint64_t expiredLease = 1ULL;
+            uint32_t zeroPres = 0;
             SIZE_T bw = 0;
             runtime::DynWriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x04), &fps60, 4, &bw);
             runtime::DynWriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x08), &zeroTicks, 8, &bw);
             runtime::DynWriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &expiredLease, 8, &bw);
-            FlushInstructionCache(sess.hProc, reinterpret_cast<LPCVOID>(sess.caveBase), 0x300);
+            runtime::DynWriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x60), &zeroPres, 4, &bw);
+            FlushInstructionCache(sess.hProc, reinterpret_cast<LPCVOID>(sess.caveBase), 0x400);
         }
 
         for (auto it = sess.backups.rbegin(); it != sess.backups.rend(); ++it) {
@@ -179,6 +247,13 @@ void RevertModEffects(ModSessionState& sess) {
             CloseHandle(ht);
         }
     }
+    if (sess.renderTid) {
+        HANDLE ht = OpenThread(THREAD_SET_INFORMATION, FALSE, sess.renderTid);
+        if (ht) {
+            SetThreadPriority(ht, sess.origRenderThreadPrio);
+            CloseHandle(ht);
+        }
+    }
     sess.backups.clear();
 }
 
@@ -200,6 +275,8 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     if (!rLoopB) {
         rLoopB = ResolveLoopBByIat(txt.data(), txt.size(), txtRva, base, false, iat.pSleepRva, hp, caveMagic);
     }
+    uint32_t rPresentBuf = ScanAob(txt.data(), txt.size(), txtRva,
+        "D1 E9 83 E1 01 85 D2 74 ?? 8B 02 6A 01 68 ?? ?? 00 00 68 ?? ?? ?? ?? 68 ?? ?? ?? ?? 6A|E8 ?? ?? ?? ?? ?? ??", 28);
 
     uint32_t rGetFps = 0, rSetFps = 0;
     uint32_t rFpsPair = ScanAob(txt.data(), txt.size(), txtRva,
@@ -279,8 +356,9 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     uint32_t rPrecacheCamo2 = rPrecacheCamo1 ? ResolveX86PrecacheCamo2(txt.data(), txt.size(), txtRva, rPrecacheCamo1) : 0;
 
     // 2. Tier 3 RSA 2048 signed remote hotfix manifest (ONLY invoked when 1+ required slot missed locally)
+    bool skipWin10 = (sess && sess->skipWin10Patch);
     auto hasAnyMissing = [&]() -> bool {
-        return !rSwitchT || !rLoopB || !rGetFps || !rSetFps || !rWin10 ||
+        return !rSwitchT || !rLoopB || !rGetFps || !rSetFps || (!rWin10 && !skipWin10) ||
                !rUpdRoundf || !rUpdSnap1 || !rUpdSnap2 || !rUpdSnap3 || !rUpdRotSnap ||
                !rRotBr || !rRotAcc || !rSilVisDup || !rSilAddDedup || !rSilAddTail ||
                !rPrecacheCamo1 || !rPrecacheCamo2;
@@ -337,8 +415,20 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
 
     if (!fpsLimRva) fpsLimRva = extractFpsLimit(rGetFps, rSetFps);
 
-    // 3. Apply Core FPS Unlock & Win10 patches atomically
-    ScopedProcessFreeze freeze(hp);
+    // 3. Apply Core FPS Unlock & Win10 patches atomically (IP-safe freeze across ALL multi-byte sites)
+    DWORD targetPid = sess ? sess->pid : GetProcessId(hp);
+    std::vector<std::pair<uintptr_t, size_t>> guardRanges;
+    if (rLoopB) guardRanges.push_back({ base + rLoopB, 6 });
+    if (rPresentBuf) guardRanges.push_back({ base + rPresentBuf, 7 });
+    if (rSwitchT) guardRanges.push_back({ base + rSwitchT, 8 });
+    if (rGetFps) guardRanges.push_back({ base + rGetFps, 6 });
+    if (rSetFps) guardRanges.push_back({ base + rSetFps, 13 });
+    if (rWin10) guardRanges.push_back({ base + rWin10, 3 });
+    if (rUpdRoundf) guardRanges.push_back({ base + rUpdRoundf, updRoundfLen });
+    if (rSilAddDedup) guardRanges.push_back({ base + rSilAddDedup, 17 });
+    if (rPrecacheCamo1) guardRanges.push_back({ base + rPrecacheCamo1, 5 });
+    if (rPrecacheCamo2) guardRanges.push_back({ base + rPrecacheCamo2, 5 });
+    ScopedProcessFreeze freeze(hp, targetPid, false, guardRanges);
     uint8_t fpsB[4];
     memcpy(fpsB, &targetFps, 4);
     if (fpsLimRva) {
@@ -367,17 +457,21 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         ++report.failCount;
     }
 
-    if (rWin10) {
+    {
         static constexpr uint8_t w10[3] = { 0xB0, 0x01, 0xC3 };
-        if (sess) {
-            uint8_t curW10[3]{};
-            if (ReadMem(hp, base + rWin10, curW10, 3) && memcmp(curW10, w10, 3) != 0) {
-                sess->win10WasUnpatched = true;
-            }
+        uint8_t curW10[3]{};
+        bool readW10 = (rWin10 != 0) && ReadMem(hp, base + rWin10, curW10, 3);
+        bool alreadyPatchedW10 = readW10 && (memcmp(curW10, w10, 3) == 0);
+        if (skipWin10) {
+            ++report.okCount;
+            w10Ok = true;
+            if (sess && alreadyPatchedW10) sess->legacyWin10Patched = true;
+        } else if (rWin10) {
+            if (sess && readW10 && !alreadyPatchedW10) sess->win10WasUnpatched = true;
+            w10Ok = ApplyPatchLogged(hp, base, rWin10, w10, sizeof(w10), report, sess);
+        } else {
+            ++report.failCount;
         }
-        w10Ok = ApplyPatchLogged(hp, base, rWin10, w10, sizeof(w10), report, sess);
-    } else {
-        ++report.failCount;
     }
 
     // 4. Precision 1:1 Aim fixes
@@ -416,17 +510,20 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
 
     if (rUpdRoundf) {
         if (updRoundfLen == 54) {
-            uint8_t cur[15]{};
+            uint8_t cur[54]{};
             if (ReadMem(hp, base + rUpdRoundf, cur, sizeof(cur))) {
-                if (cur[0] == 0xF3 && cur[1] == 0x0F && cur[2] == 0x11 && cur[3] == 0x4C && cur[4] == 0x24 &&
+                if (cur[0] == 0xF3 && cur[1] == 0x0F && cur[2] == 0x11 &&
+                    (cur[3] & 0xC7) == 0x44 && cur[4] == 0x24 &&
                     cur[6] == 0xEB && cur[7] == 0x2E) {
                     ++report.okCount;
                     rfOk = true;
-                } else if (cur[8] == 0x51 && cur[9] == 0xF3 && cur[10] == 0x0F && cur[11] == 0x11 &&
-                           cur[12] == 0x4C && cur[13] == 0x24 && cur[14] >= 4u) {
+                } else if (cur[0] == 0xF3 && cur[1] == 0x0F && cur[2] == 0x59 && cur[3] == 0x05 &&
+                           cur[8] == 0x51 && cur[9] == 0xF3 && cur[10] == 0x0F && cur[11] == 0x11 &&
+                           (cur[12] & 0xC7) == 0x44 && cur[13] == 0x24 && cur[14] >= 4u &&
+                           cur[43] == 0x83 && cur[44] == 0xC4 && cur[45] == 0x04) {
                     uint8_t r54[54];
                     memset(r54, 0x90, sizeof(r54));
-                    r54[0] = 0xF3; r54[1] = 0x0F; r54[2] = 0x11; r54[3] = 0x4C; r54[4] = 0x24;
+                    memcpy(r54, cur + 9, 6);
                     r54[5] = static_cast<uint8_t>(cur[14] - 4u);
                     r54[6] = 0xEB; r54[7] = 0x2E;
                     rfOk = ApplyPatchLogged(hp, base, rUpdRoundf, r54, sizeof(r54), report, sess);
@@ -519,12 +616,20 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     }
     report.spottingOk = svOk && saOk && stOk && c1Ok && c2Ok;
 
-    // 6. Deploy 32 bit Pacer + SwitchT Trampoline
+    // 6. Deploy 32-bit CRM6.5 Hybrid WaitableTimer + PAUSE LoopB Pacer + SwitchT Trampoline (NO Present hook)
     bool swOk = false;
     if (rLoopB && iat.pQpcRva && iat.pSleepRva) {
         LARGE_INTEGER qf{};
         QueryPerformanceFrequency(&qf);
         uint64_t ticks = static_cast<uint64_t>(qf.QuadPart) / targetFps;
+
+        if (rPresentBuf) {
+            uint8_t pb[7]{};
+            if (ReadMem(hp, base + rPresentBuf, pb, 7) && pb[0] == 0xE8 && pb[5] == 0x90 && pb[6] == 0x90) {
+                static constexpr uint8_t origPres[7] = { 0x6A, 0x00, 0x51, 0x52, 0xFF, 0x50, 0x20 };
+                PatchVerified(hp, base, rPresentBuf, origPres, 7, nullptr);
+            }
+        }
 
         uint32_t switchJoinVa = 0;
         if (rSwitchT) {
@@ -546,12 +651,23 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         uint8_t curLb[6]{};
         ReadMem(hp, base + rLoopB, curLb, 6);
         uintptr_t existingCave = 0;
+        uintptr_t legacyCave = 0;
+        bool legacyIsCrm6 = false;
         if (curLb[0] == 0xE8) {
             int32_t rel = *reinterpret_cast<int32_t*>(curLb + 1);
             uintptr_t cand = base + rLoopB + 5 + rel;
             uint32_t mag = 0;
-            if (cand >= 0x60 && ReadMem(hp, cand - 0x60, &mag, 4) && mag == caveMagic) {
-                existingCave = cand - 0x60;
+            if (cand >= 0x80 && ReadMem(hp, cand - 0x80, &mag, 4)) {
+                if (mag == caveMagic) existingCave = cand - 0x80;
+                else if (mag == kCaveMagicCrm64 || mag == kCaveMagicCrm63 || mag == kCaveMagicCrm62 ||
+                         mag == kCaveMagicCrm61 || mag == kCaveMagicCrm6) {
+                    legacyCave = cand - 0x80;
+                    legacyIsCrm6 = true;
+                }
+            }
+            if (!existingCave && !legacyCave && cand >= 0x60 && ReadMem(hp, cand - 0x60, &mag, 4) &&
+                (mag == kCaveMagicCrm5 || mag == kCaveMagicV24 || mag == kCaveMagicCrm4)) {
+                legacyCave = cand - 0x60;
             }
         }
 
@@ -559,33 +675,45 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         QueryPerformanceCounter(&qn);
         uint64_t initLeaseQpc = proof.computeInitialLeaseQpc(static_cast<uint64_t>(qn.QuadPart),
                                                              static_cast<uint64_t>(qf.QuadPart));
+        bool forceSpin = (sess && sess->forceSpinPacer);
 
         if (existingCave) {
             SIZE_T bw = 0;
             runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x04), &targetFps, 4, &bw);
             runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x08), &ticks, 8, &bw);
             runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x50), &initLeaseQpc, 8, &bw);
+            uint64_t curH = 0;
+            if (ReadMem(hp, existingCave + 0x58, &curH, 8)) {
+                if (forceSpin && curH != 0) {
+                    uint64_t z = 0;
+                    runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &z, 8, &bw);
+                } else if (!forceSpin && curH == 0) {
+                    uint64_t newH = CreateHighResRemoteTimer(hp);
+                    if (newH) runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &newH, 8, &bw);
+                }
+            }
             if (switchJoinVa) {
-                runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x281), &targetFps, 4, &bw);
+                runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x801), &targetFps, 4, &bw);
                 swOk = true;
             }
-            FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(existingCave), 0x300);
+            FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(existingCave), 0x900);
             if (sess) sess->caveBase = existingCave;
             ++report.okCount;
             report.pacerOk = true;
             if (!swOk) ++report.failCount;
-        } else if (curLb[0] == 0xFF && curLb[1] == 0x15) {
+        } else if (legacyCave || (curLb[0] == 0xFF && curLb[1] == 0x15)) {
             uintptr_t caveBase = reinterpret_cast<uintptr_t>(
                 runtime::DynVirtualAllocEx(hp, NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
             if (!caveBase || caveBase > 0xFFFF0000ULL) {
                 ++report.failCount;
             } else {
+                Crm6TimerBindings tb = PrepareCrm6Timers(hp, targetPid, false, static_cast<uint64_t>(qf.QuadPart), forceSpin);
                 auto cave = BuildX86Cave(static_cast<uint32_t>(caveBase), targetFps, ticks,
                                          static_cast<uint32_t>(base + iat.pQpcRva),
                                          static_cast<uint32_t>(base + iat.pSleepRva),
-                                         switchJoinVa ? switchJoinVa : static_cast<uint32_t>(caveBase + 0x280),
-                                         proof);
-                if (cave.size() < 0x28A) {
+                                         switchJoinVa ? switchJoinVa : static_cast<uint32_t>(caveBase + 0x800),
+                                         tb, 0u, proof);
+                if (cave.size() < 0x80A) {
                     ++report.failCount;
                 } else {
                     memcpy(cave.data() + 0x50, &initLeaseQpc, 8);
@@ -597,20 +725,29 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
                         FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(caveBase), cave.size());
                         if (sess) sess->caveBase = caveBase;
 
-                        int32_t relLb = static_cast<int32_t>(static_cast<uint32_t>(caveBase + 0x60) -
+                        int32_t relLb = static_cast<int32_t>(static_cast<uint32_t>(caveBase + 0x80) -
                                                              (static_cast<uint32_t>(base) + rLoopB + 5));
                         uint8_t lbHook[6] = { 0xE8, 0, 0, 0, 0, 0x90 };
                         memcpy(lbHook + 1, &relLb, 4);
                         report.pacerOk = ApplyPatchLogged(hp, base, rLoopB, lbHook, 6, report, sess);
 
                         if (rSwitchT && switchJoinVa) {
-                            int32_t relSw = static_cast<int32_t>(static_cast<uint32_t>(caveBase + 0x280) -
+                            int32_t relSw = static_cast<int32_t>(static_cast<uint32_t>(caveBase + 0x800) -
                                                                  (static_cast<uint32_t>(base) + rSwitchT + 5));
                             uint8_t swHook[8] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90 };
                             memcpy(swHook + 1, &relSw, 4);
                             swOk = ApplyPatchLogged(hp, base, rSwitchT, swHook, 8, report, sess);
                         } else {
                             ++report.failCount;
+                        }
+
+                        if (report.pacerOk && legacyCave) {
+                            uint64_t zeroTicks = 0;
+                            runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x08), &zeroTicks, 8, &bw);
+                            if (legacyIsCrm6) {
+                                uint32_t zeroPres = 0;
+                                runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x60), &zeroPres, 4, &bw);
+                            }
                         }
                     }
                 }

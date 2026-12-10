@@ -3,6 +3,7 @@
 // Redistribution of compiled binaries or modified forks is strictly prohibited.
 
 #include "cr1m/aob.hpp"
+#include "cr1m/pacer.hpp"
 #include "cr1m/win_runtime.hpp"
 #include <algorithm>
 #include <cctype>
@@ -97,6 +98,58 @@ ScopedProcessFreeze::ScopedProcessFreeze(HANDLE hp) : hProc_(hp) {
     if (hProc_ && api.pNtSuspend && api.pNtResume) {
         if (api.pNtSuspend(hProc_) == 0) frozen_ = true;
     }
+}
+
+ScopedProcessFreeze::ScopedProcessFreeze(HANDLE hp, DWORD pid, bool is64,
+                                         const std::vector<std::pair<uintptr_t, size_t>>& guardRanges)
+    : hProc_(hp) {
+    auto& api = runtime::Api();
+    if (!hProc_ || !api.pNtSuspend || !api.pNtResume) return;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        if (api.pNtSuspend(hProc_) != 0) return;
+        frozen_ = true;
+        if (pid == 0 || guardRanges.empty()) return;
+
+        bool hitGuard = false;
+        HANDLE hSnap = runtime::DynCreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (hSnap != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            if (runtime::DynThread32First(hSnap, &te)) {
+                do {
+                    if (te.th32OwnerProcessID != pid) continue;
+                    HANDLE ht = OpenThread(THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+                    if (!ht) continue;
+                    uintptr_t ip = 0;
+                    if (is64) {
+                        CONTEXT ctx{};
+                        ctx.ContextFlags = CONTEXT_CONTROL;
+                        if (GetThreadContext(ht, &ctx)) ip = static_cast<uintptr_t>(ctx.Rip);
+                    } else {
+                        WOW64_CONTEXT ctx{};
+                        ctx.ContextFlags = WOW64_CONTEXT_CONTROL;
+                        if (Wow64GetThreadContext(ht, &ctx)) ip = static_cast<uintptr_t>(ctx.Eip);
+                    }
+                    CloseHandle(ht);
+                    if (ip != 0) {
+                        for (const auto& r : guardRanges) {
+                            if (ip >= r.first && ip < r.first + r.second) {
+                                hitGuard = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (hitGuard) break;
+                } while (runtime::DynThread32Next(hSnap, &te));
+            }
+            CloseHandle(hSnap);
+        }
+        if (!hitGuard) return;
+        api.pNtResume(hProc_);
+        frozen_ = false;
+        Sleep(1);
+    }
+    if (api.pNtSuspend(hProc_) == 0) frozen_ = true;
 }
 
 ScopedProcessFreeze::~ScopedProcessFreeze() {
@@ -496,7 +549,7 @@ uint32_t ResolveLoopBByIat(const uint8_t* txt, size_t txtSz, uint32_t txtRva,
         }
     }
 
-    // Also support re attach when LoopB was already hooked to an active CRM5 cave.
+    // Also support re attach when LoopB was already hooked to an active CRM6.5 / legacy cave.
     if (matches.empty() && hp != NULL && caveMagic != 0) {
         for (size_t i = 0; i + 6 <= txtSz; ++i) {
             if (txt[i] == 0xE8 && txt[i + 5] == 0x90 && HasDiv1000Prefix(txt, i)) {
@@ -504,7 +557,16 @@ uint32_t ResolveLoopBByIat(const uint8_t* txt, size_t txtSz, uint32_t txtRva,
                 memcpy(&rel, txt + i + 1, 4);
                 uintptr_t cand = baseAddr + txtRva + i + 5 + static_cast<intptr_t>(rel);
                 uint32_t mag = 0;
-                if (cand >= 0x60 && ReadMem(hp, cand - 0x60, &mag, 4) && mag == caveMagic) {
+                bool matched = false;
+                if (cand >= 0x80 && ReadMem(hp, cand - 0x80, &mag, 4) &&
+                    (mag == caveMagic || mag == kCaveMagicCrm64 || mag == kCaveMagicCrm63 ||
+                     mag == kCaveMagicCrm62 || mag == kCaveMagicCrm61 || mag == kCaveMagicCrm6)) {
+                    matched = true;
+                } else if (cand >= 0x60 && ReadMem(hp, cand - 0x60, &mag, 4) &&
+                           (mag == caveMagic || mag == kCaveMagicCrm5 || mag == kCaveMagicV24 || mag == kCaveMagicCrm4)) {
+                    matched = true;
+                }
+                if (matched) {
                     matches.push_back(txtRva + static_cast<uint32_t>(i));
                 }
             }

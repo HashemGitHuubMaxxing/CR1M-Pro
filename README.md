@@ -18,10 +18,12 @@ CR1M Pro Mod modifies `wotblitz.exe` in memory at runtime to fix frame pacing, c
 
 ## What the Mod Actually Does
 
-1. **Precision Pure User Mode QPC Frame Pacer (`src/engine/pacer.cpp`):**
+1. **CRM6.5 Hybrid High-Resolution WaitableTimer + PAUSE Frame Pacer & Hardware-Aware DX11 Pipeline (`src/engine/pacer.cpp`, `src/platform/vrr.cpp`):**
    - Unlocks the engine framerate limit cleanly up to a VRR safe ceiling (`<= 154 FPS`) adapted to the attached display refresh rate.
-   - Replaces coarse integer `1000 / fps` + `Sleep()` frame pacing in `DAVA::EngineBackend::Run` (Loop B) with an inline user mode `QueryPerformanceCounter` + hardware `PAUSE` (`F3 90`) spin cave, eliminating Windows 11 `15.625 ms` timer coalescing frame drops.
-   - Forces `DAVA::IsRunningOnWin10()` to return `true` so DX11 Flip Model (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) stays enabled.
+   - Replaces coarse integer `1000 / fps` + `Sleep()` frame pacing in `DAVA::EngineBackend::Run` (Loop B) with the **CRM6.5** hybrid pacer: wakes cleanly via a kernel `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` timer up to `1.4 ms` before the frame deadline, then finishes with sub-microsecond `QueryPerformanceCounter` + hardware `PAUSE` (`F3 90`) precision, with dynamic `50 ms` stall-guard re-anchoring and automatic pure `QPC + PAUSE` fallback if high-resolution timers are unavailable (never falling back to coarse `15.625 ms` timers and never hooking `IDXGISwapChain::Present`).
+   - Automatically selects the optimal DX11 presentation pipeline per GPU & OS:
+     - **NVIDIA GPUs (Desktop & Hybrid Laptops) & Windows 10 / Pre-22H2:** Forces `DAVA::IsRunningOnWin10()` to return `true` for DX11 Flip Model (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) with strict zero-touch on `SwapEffectUpgradeEnable` and zero MPO changes.
+     - **AMD GPUs on Windows 11 22H2+ (`Build >= 22621`):** Leaves `DAVA::IsRunningOnWin10()` unpatched and verifies Windows 11 **OS Flip Upgrade** (`SwapEffectUpgradeEnable`, bit-0 preserving) so DWM promotes the swapchain cleanly to native FreeSync/VRR without `Composed: Flip` jitter, with automatic fallback to `rWin10` if registry policy blocks OS Flip, 1-key `[R]` clean relaunch on stale attach, and an AMD-Win11-only `[F]` interactive pipeline toggle.
 2. **Precision 1:1 Linear Mouse Aim (`src/engine/patcher_x64.cpp`, `src/engine/patcher_x86.cpp`):**
    - Bypasses the 2 frame mouse velocity smear filter in `BattleCamera::Rotate` while preserving Right Click Free Look and live FOV scaling.
    - Locks the camera acceleration factor (`addss` to `movss`) to an invariant `1.0f`.
@@ -31,9 +33,10 @@ CR1M Pro Mod modifies `wotblitz.exe` in memory at runtime to fix frame pacing, c
    - NOPs `CamouflageApplier::RemoveCamouflageFlags` / `RestoreCamouflageFlags` around `PreBuildMaterials` in `GameScene::PrecacheTankModel` so camouflaged shaders compile during battle load instead of stalling on first spot.
    - Live self heals deprecated `RemoveEntity` cache patches (`SilKeepCacheHeal`) to prevent tank destruction freezes.
 4. **Hardware Topology, Display EDID VRR & OS Scheduling (`src/platform/vrr.cpp`, `src/engine/patcher_x86.cpp`):**
+   - Determines the active high-performance rendering GPU via `IDXGIFactory1` -> `IDXGIFactory6::EnumAdapterByGpuPreference(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)` with live process UMD verification (`nvwgf2um*`/`nvldumd*` vs `amdxx*`/`atidxx*`/`aticfx*`/`amdxc*`), preventing Ryzen iGPU + NVIDIA dGPU desktop/laptop collisions.
    - Reads primary monitor EDID hardware VRR capabilities via `QueryDisplayConfig` (DisplayID 2.0 FreeSync, CTA 861 FreeSync VSDB, HDMI 2.1 VRR VSDB, and EDID 1.4 DisplayPort Adaptive Sync) so fixed refresh panels are never prompted unnecessarily.
-   - Audits Windows DirectX VRR, DXGI Tearing, AMD FreeSync (via ADLX), and NVIDIA VRR / GSync (via NVAPI DRS, catching both `OFF` and `FULLSCREEN ONLY` on VRR capable direct displays), with automatic Hybrid Optimus and MSHybrid safety and optional one key launch of NVIDIA App, NVIDIA Control Panel, or AMD Adrenalin.
-   - Configures per EXE DirectX GPU preferences (`UserGpuPreferences`), disables GameDVR, disables Win11 power and timer throttling, and boosts game process and main render thread priority.
+   - Audits Windows DirectX VRR, DXGI Tearing, multi-monitor AMD FreeSync (via ADLX, skipped entirely on Ryzen + NVIDIA desktops), and NVIDIA VRR / GSync (via NVAPI DRS, catching both `OFF` and `FULLSCREEN ONLY` on VRR capable direct displays), with automatic Hybrid Optimus and MSHybrid safety and optional one key launch of NVIDIA App, NVIDIA Control Panel, or AMD Adrenalin.
+   - Configures per EXE DirectX GPU preferences (`UserGpuPreferences`), disables GameDVR, disables Win11 power and timer throttling, boosts game process and main + render threads (`THREAD_PRIORITY_HIGHEST`, explicitly excluding `libcef.dll` threads via `NtQueryInformationThread`), and maintains a lightweight 1 Hz Priority Guard while the launcher window remains open.
 5. **Client Verification, Signed OTA Updates & 15 Minute Free Test Drive (`src/auth/`):**
    - Uses an embedded RSA 2048 public key (zero private secrets in the client) to verify signed offline receipts bound to a BIOS update safe physical silicon fingerprint, with signed fail open status checks and a 15 minute Free Test Drive.
    - Runs a zero latency background check against `GET https://cr1m.net/api/client/release` (RSA 2048 signed release manifest) so users can update in place with one keypress (`U` + `ENTER`, verified via PE64 header + Windows CNG SHA 256 + atomic `MoveFileExW` swap, zero shell scripts) whenever a new build drops.
@@ -41,6 +44,21 @@ CR1M Pro Mod modifies `wotblitz.exe` in memory at runtime to fix frame pacing, c
 ---
 
 ## Update Log
+
+### v2.5.0 (2026-12-10)
+- **CRM6.5 Hybrid High-Resolution WaitableTimer + PAUSE LoopB Pacer (`src/engine/pacer.cpp`):**
+  - Replaced pure spin-waiting with a hybrid kernel `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + `1.4 ms` `QPC + PAUSE` spin-tail cave (`CM65`, `0x80`-byte header) that achieves sub-millisecond frame-time consistency even under `NORMAL_PRIORITY_CLASS` contention while drastically reducing CPU spin heat and preventing DWM/render-thread starvation.
+  - Added dynamic `50 ms` stall-guard re-anchoring (`clamp(qpcFreq / 20, 50000, 0x7FFFFFFF)`) to eliminate post-hitch / Alt-Tab catch-up bursts across all QPC frequencies (`10 MHz`, `24 MHz`, etc.), with strict zero fallback to coarse `flags=0` `15.625 ms` WaitableTimers and zero `IDXGISwapChain::Present` hooking (keeping VSync `SyncInterval = 1` intact).
+  - Supports seamless live in-place upgrades from legacy `CRM4` / `CRM5` / `v2.4` / `CM61..CM64` caves and in-place `HYBRID` <-> `SPIN` switching (`PacerMode=AUTO|HYBRID|SPIN` or `--pacer=auto|hybrid|spin`).
+- **Fail-Proof NVIDIA & AMD Display Pipeline Architecture (`src/platform/vrr.cpp`, `src/main.cpp`):**
+  - **Strict NVIDIA Zero-Touch:** Resolves the true high-performance rendering GPU via `IDXGIFactory1` -> `IDXGIFactory6::EnumAdapterByGpuPreference` + prefix-matched live UMD verification (`nvwgf2um*`/`nvldumd*` including Win11 CFG variants). NVIDIA rigs keep the proven `rWin10` DX11 Flip Model path, never write `SwapEffectUpgradeEnable`, never touch MPO (`OverlayTestMode`), and never load `amdadlx64.dll` on Ryzen iGPU + NVIDIA desktops (while still auditing ADLX panel FreeSync on Ryzen + NVIDIA MSHybrid laptops and flagging live GPU mismatch on attach).
+  - **Self-Healing AMD Win11 22H2+ OS Flip Upgrade (`Build >= 22621`):** Preserves native `DAVA::IsRunningOnWin10()` and enforces bit-0-preserving `SwapEffectUpgradeEnable` (`1`/`257` preserved; missing/`0`/`256` self-healed to `1` per-exe, global filled only when missing or user-confirmed `[Y]` if explicitly `0`) with per-exe-over-global precedence validation (`IsOsFlipEffectivelyEnabled`) and automatic fallback to `rWin10` if registry writes fail.
+  - **Unified 3-Store Clean Relaunch (`[R]`) & AMD Win11 Pipeline Toggle (`[F]`):** Detects stale attach, GPU mismatch, or legacy `rWin10` patches across Microsoft Store, Steam, and WGC with a pre-verified `CanLaunchStore` safeguard before termination, and adds an AMD-Win11-only `[F]` interactive pipeline switcher in `[Priority Guard Active]` plus `DisplayPipeline=AUTO|FLIP|OS_UPGRADE` (`--pipeline=...`).
+- **Thread-Safe Patching, `libcef`-Safe Scheduling & MS Store 11.22 Re-Attach Fix (`src/engine/aob.cpp`, `src/engine/patcher_*.cpp`):**
+  - Upgraded `ScopedProcessFreeze` with IP-guarded suspension checking every target thread's `RIP`/`EIP` against all 9 multi-byte patch ranges before writing or reverting bytes.
+  - Added `libcef.dll` thread start-address filtering (`OpenThread(THREAD_QUERY_INFORMATION)` + `NtQueryInformationThread(class 9)`) to dual-thread (`main` + `render`) priority boosting and added a lightweight 1 Hz **Priority Guard** while the console remains open.
+  - Fixed MS Store `x64` `11.22.235.0` re-attach `SetFps` resolution with a dedicated 11.22 Tier-1 fallback AOB plus a structural `GetFps -> SetFps` caller-pair resolver, and generalized `x86` 54-byte `UpdRoundf` register handling (`(modrm & 0xC7) == 0x44`).
+  - Streamlined `[SUCCESS]` console output to a single clean confirmation line (`[SUCCESS] All engine optimizations are applied`).
 
 ### v2.4.0 (2026 11 25)
 - **Three Tier Update Resilient Signature Engine:** Added hardened register tolerant Tier 1 AOBs, Tier 2 structural resolvers anchored on `KERNEL32!Sleep` IAT xrefs + `1000 / idiv`, call graphs, `.rdata` `0.0f` scans, and dynamic `x86` epilogue calculation, plus Tier 3 fail open RSA 2048 signed remote signature hotfix manifests with per architecture anti rollback caching.
@@ -67,7 +85,7 @@ CR1M Pro Mod modifies `wotblitz.exe` in memory at runtime to fix frame pacing, c
   - `GetSystemFirmwareTable` / `DeviceIoControl` (`src/auth/hwid.cpp`): read only SMBIOS and disk serial queries used strictly to compute a local SHA256 hardware fingerprint for license binding and spoofer warnings.
   - `WinHttpReadData` / `MoveFileExW` / `CreateProcessW` (`src/auth/license.cpp`): used strictly when the user explicitly presses `U` to install an RSA 2048 and Windows CNG SHA 256 verified update in place from `https://cr1m.net` (zero `cmd.exe`, `powershell.exe`, or batch scripts).
 - **Windows Registry & Local State (Zero Startup or COM Persistence):**
-  - Performance tuning writes `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` (GPU preference, Flip model, VRR) and `HKCU\System\GameConfigStore` (`GameDVR`), reads primary monitor EDID bytes read only from `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\...\Device Parameters\EDID` (`src/platform/vrr.cpp`) to detect hardware VRR capability, and stores user config, language, signed signature cache, and license cache in `%APPDATA%\CR1M_Pro_Mod\`.
+  - Performance tuning writes `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` (`GpuPreference=2` and `VRROptimizeEnable=1`; `SwapEffectUpgradeEnable` is written **only** on AMD Windows 11 22H2+ and never modified on NVIDIA GPUs — **MPO / `OverlayTestMode` is never read or modified**), writes `HKCU\System\GameConfigStore` (`GameDVR`), reads primary monitor EDID bytes read only from `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\...\Device Parameters\EDID` (`src/platform/vrr.cpp`) to detect hardware VRR capability, and stores user config, language, signed signature cache, and license cache in `%APPDATA%\CR1M_Pro_Mod\`.
   - User confirmed OTA updates write a temporary `.new` file and rename the prior binary to `.old` next to the executable during atomic swap; the relaunched binary automatically deletes `.old` on startup.
   - During the 15 minute Free Test Drive, `src/auth/trial.cpp` stores a 76 byte encrypted binary countdown record (`ConfigData` under a dedicated `CLSID` key plus hidden local cache files) solely to track trial elapsed time. **No `InprocServer32`, COM server, DLL hook, Run key, or startup persistence is ever created.**
 - **EULA Notice:** Although CR1M Pro Mod is strictly performance and bugfix oriented with zero cheat features, modifying game memory at runtime may conflict with Wargaming's EULA. Use at your own discretion.
@@ -90,7 +108,7 @@ include/cr1m/
   vrr.hpp            # Primary EDID VRR parser, GPU topology, DXGI/ADLX/NVAPI & GPU apps
   clients.hpp        # MS Store (x64), Steam (x86), and WGC (x86) discovery/launch
   aob.hpp            # Single read AOB scanner, PE/IAT structural & manifest rule parsers
-  pacer.hpp          # Pure user mode QPC + PAUSE x64/x86 code cave emitters
+  pacer.hpp          # CRM6.5 Hybrid WaitableTimer + PAUSE x64/x86 code cave emitters
   patcher.hpp        # System priority tweaks, rollback, and x64/x86 engine patchers
 
 src/

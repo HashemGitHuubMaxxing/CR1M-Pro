@@ -51,6 +51,32 @@ bool IsMsStoreBlitzInstalled() {
     return (r == ERROR_INSUFFICIENT_BUFFER && count > 0);
 }
 
+std::wstring FindMsStoreBlitzExe() {
+    auto fn = runtime::Api().pGetPkgFam;
+    if (!fn) return L"";
+    UINT32 count = 0, bufLen = 0;
+    if (fn(L"7458BE2C.546184C62B2A0_x4tje2y229k00", &count, nullptr, &bufLen, nullptr) != ERROR_INSUFFICIENT_BUFFER ||
+        count == 0 || bufLen == 0) {
+        return L"";
+    }
+    std::vector<PWSTR> names(count);
+    std::vector<WCHAR> buf(bufLen);
+    if (fn(L"7458BE2C.546184C62B2A0_x4tje2y229k00", &count, names.data(), &bufLen, buf.data()) != ERROR_SUCCESS ||
+        count == 0 || !names[0]) {
+        return L"";
+    }
+    using FnGetPkgPath = LONG (WINAPI*)(PCWSTR, UINT32*, PWSTR);
+    HMODULE hk32 = GetModuleHandleW(L"kernel32.dll");
+    auto pGetPath = hk32 ? reinterpret_cast<FnGetPkgPath>(GetProcAddress(hk32, "GetPackagePathByFullName")) : nullptr;
+    if (!pGetPath) return L"";
+    UINT32 pathLen = 0;
+    if (pGetPath(names[0], &pathLen, nullptr) != ERROR_INSUFFICIENT_BUFFER || pathLen == 0) return L"";
+    std::vector<WCHAR> pbuf(pathLen);
+    if (pGetPath(names[0], &pathLen, pbuf.data()) != ERROR_SUCCESS) return L"";
+    std::wstring exe = std::wstring(pbuf.data()) + L"\\wotblitz.exe";
+    return FileExistsW(exe) ? exe : L"";
+}
+
 std::wstring FindSteamBlitzExe() {
     HKEY hk = NULL;
     std::wstring steamPath;
@@ -163,21 +189,43 @@ ClientInventory DiscoverClients() {
     return inv;
 }
 
-bool LaunchSpecificStore(const std::string& store, const ClientInventory& inv) {
+bool CanLaunchStore(const std::string& store, const ClientInventory& inv, const std::wstring& fallbackExe) {
+    if (store == "MSSTORE") return inv.hasMs;
+    if (store == "STEAM") return !inv.steamExe.empty() || !fallbackExe.empty();
+    if (store == "WGC") return !inv.wgcExe.empty() || !fallbackExe.empty();
+    return false;
+}
+
+bool LaunchSpecificStore(const std::string& store, const ClientInventory& inv,
+                         bool allowSwapEffectUpgrade, bool* outRegOk,
+                         const std::wstring& fallbackExe) {
+    if (outRegOk) *outRegOk = true;
     if (store == "MSSTORE" && inv.hasMs) {
+        std::wstring msExe = FindMsStoreBlitzExe();
+        if (msExe.empty()) msExe = fallbackExe;
+        if (!msExe.empty()) {
+            bool regOk = EnsureExeGpuPreferences(msExe, allowSwapEffectUpgrade);
+            if (outRegOk) *outRegOk = regOk;
+        }
         ShellExecuteW(NULL, L"open", L"explorer.exe",
                       L"shell:AppsFolder\\7458BE2C.546184C62B2A0_x4tje2y229k00!Game", NULL, SW_SHOWNORMAL);
         return true;
     }
-    if (store == "STEAM" && !inv.steamExe.empty()) {
-        EnsureExeGpuPreferences(inv.steamExe);
+    if (store == "STEAM") {
+        std::wstring stExe = !inv.steamExe.empty() ? inv.steamExe : fallbackExe;
+        if (stExe.empty()) return false;
+        bool regOk = EnsureExeGpuPreferences(stExe, allowSwapEffectUpgrade);
+        if (outRegOk) *outRegOk = regOk;
         ShellExecuteW(NULL, L"open", L"steam://rungameid/444200", NULL, NULL, SW_SHOWNORMAL);
         return true;
     }
-    if (store == "WGC" && !inv.wgcExe.empty()) {
-        EnsureExeGpuPreferences(inv.wgcExe);
-        std::wstring dir = inv.wgcExe.substr(0, inv.wgcExe.find_last_of(L"\\/"));
-        ShellExecuteW(NULL, L"open", inv.wgcExe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
+    if (store == "WGC") {
+        std::wstring wgExe = !inv.wgcExe.empty() ? inv.wgcExe : fallbackExe;
+        if (wgExe.empty()) return false;
+        bool regOk = EnsureExeGpuPreferences(wgExe, allowSwapEffectUpgrade);
+        if (outRegOk) *outRegOk = regOk;
+        std::wstring dir = wgExe.substr(0, wgExe.find_last_of(L"\\/"));
+        ShellExecuteW(NULL, L"open", wgExe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
         return true;
     }
     return false;
@@ -238,7 +286,13 @@ std::string SelectTargetClient(const ModConfig& cfg, const ClientInventory& inv,
     return "";
 }
 
-void TerminateAndRelaunchSteam(DWORD oldPid, HANDLE& hProc, const ClientInventory& inv) {
+bool TerminateAndRelaunchClient(const std::string& store, DWORD oldPid, HANDLE& hProc,
+                                const ClientInventory& inv, bool allowSwapEffectUpgrade,
+                                bool* outRegOk, const std::wstring& fallbackExe) {
+    if (!CanLaunchStore(store, inv, fallbackExe)) {
+        if (outRegOk) *outRegOk = false;
+        return false;
+    }
     if (hProc) {
         CloseHandle(hProc);
         hProc = NULL;
@@ -251,12 +305,12 @@ void TerminateAndRelaunchSteam(DWORD oldPid, HANDLE& hProc, const ClientInventor
             CloseHandle(hTerm);
         }
         for (int w = 0; w < 50; ++w) {
-            if (FindWotbPid("STEAM") == 0) break;
+            if (FindWotbPid(store) == 0) break;
             Sleep(100);
         }
         Sleep(800);
     }
-    LaunchSpecificStore("STEAM", inv);
+    return LaunchSpecificStore(store, inv, allowSwapEffectUpgrade, outRegOk, fallbackExe);
 }
 
 } // namespace cr1m

@@ -64,6 +64,7 @@ void RunLiveTrialWatchdog(AuthSession& auth,
                           const Kernel32Iat& iat,
                           uint32_t targetFps,
                           bool nonInteractive,
-                          const RdataSlice* rdata = nullptr);
+                          const RdataSlice* rdata = nullptr,
+                          bool allowSwapEffectUpgrade = false);
 
 } // namespace cr1m

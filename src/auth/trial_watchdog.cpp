@@ -84,7 +84,8 @@ void RunLiveTrialWatchdog(AuthSession& auth,
                           const Kernel32Iat& iat,
                           uint32_t targetFps,
                           bool nonInteractive,
-                          const RdataSlice* rdata) {
+                          const RdataSlice* rdata,
+                          bool allowSwapEffectUpgrade) {
     LARGE_INTEGER leaseQf{};
     QueryPerformanceFrequency(&leaseQf);
     uint64_t qpcFreq = (leaseQf.QuadPart > 0) ? static_cast<uint64_t>(leaseQf.QuadPart) : 1ULL;
@@ -397,6 +398,9 @@ void RunLiveTrialWatchdog(AuthSession& auth,
                 ActivateStatus st = ActivateLicenseKeyOnline(auth.hb, normKey, licDir, licPath, activeKey, newProof);
                 if (st == ActivateStatus::Ok && newProof) {
                     proof = std::move(*newProof);
+                    auth.trialActive = false;
+                    auth.licensed = true;
+                    auth.licenseKey = activeKey;
                     unlocked = true;
                     SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
                     ConPrint(TR("  [OK] License activated & bound to this PC (",
@@ -408,12 +412,12 @@ void RunLiveTrialWatchdog(AuthSession& auth,
                                 uint64_t zeroLease = 0ULL;
                                 SIZE_T bw = 0;
                                 runtime::DynWriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &zeroLease, 8, &bw);
-                                FlushInstructionCache(sess.hProc, reinterpret_cast<LPCVOID>(sess.caveBase), 0x60);
+                                FlushInstructionCache(sess.hProc, reinterpret_cast<LPCVOID>(sess.caveBase), 0x80);
                             }
                             ConPrint(TR("  [OK] Upgraded live to Unlimited License (zero frame interruption).\n",
                                         "  [OK] \xD0\x91\xD0\xB5\xD0\xB7\xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82\xD0\xBD\xD0\xB0\xD1\x8F \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBD\xD0\xB0 \xD0\xBB\xD0\xB5\xD1\x82\xD1\x83 (\xD0\xB1\xD0\xB5\xD0\xB7 \xD1\x80\xD0\xB0\xD0\xB7\xD1\x80\xD1\x8B\xD0\xB2\xD0\xB0 \xD0\xBA\xD0\xB0\xD0\xB4\xD1\x80\xD0\xBE\xD0\xB2).\n"));
                         } else {
-                            ApplySystemPerformanceOptimizations(sess.hProc, sess.pid, &sess);
+                            ApplySystemPerformanceOptimizations(sess.hProc, sess.pid, &sess, allowSwapEffectUpgrade);
                             PatchReport rep2{};
                             bool reok = sess.is64
                                 ? ApplyPatchesX64(sess.hProc, sess.baseAddr, txtBuf, textRva, iat, targetFps, rep2, proof, &sess, rdata, &LoadOrFetchSignedSigManifest)

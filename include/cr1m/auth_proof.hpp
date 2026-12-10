@@ -74,7 +74,7 @@ inline constexpr uint64_t kExpPubX   = ExpectedPubKeyHash() ^ kPubMask;
 // Only VerifySignedReceipt() and ActivateTrialTokenFromPub() may mint a valid AuthProof.
 class AuthProof final {
 public:
-    static constexpr uint32_t kCaveMagic = 0x354D5243u; // "CRM5"
+    static constexpr uint32_t kCaveMagic = 0x35364D43u; // "CM65"
 
     AuthProof() = delete;
     AuthProof(const AuthProof&) = delete;

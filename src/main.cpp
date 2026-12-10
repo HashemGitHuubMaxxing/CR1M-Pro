@@ -16,6 +16,7 @@
 #include "cr1m/win_runtime.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
@@ -49,6 +50,8 @@ int main(int argc, char* argv[]) {
     bool noOta = false;
     bool resetLang = false;
     std::string cliLang;
+    std::string cliPipeline;
+    std::string cliPacer;
     for (int i = 1; i < argc; ++i) {
         if (_stricmp(argv[i], "--noprompt") == 0 || _stricmp(argv[i], "--no-prompt") == 0) {
             nonInteractive = true;
@@ -60,6 +63,18 @@ int main(int argc, char* argv[]) {
             cliLang = "RU";
         } else if (_stricmp(argv[i], "--lang=en") == 0) {
             cliLang = "EN";
+        } else if (_stricmp(argv[i], "--pipeline=auto") == 0) {
+            cliPipeline = "AUTO";
+        } else if (_stricmp(argv[i], "--pipeline=flip") == 0) {
+            cliPipeline = "FLIP";
+        } else if (_stricmp(argv[i], "--pipeline=os") == 0 || _stricmp(argv[i], "--pipeline=os_upgrade") == 0) {
+            cliPipeline = "OS_UPGRADE";
+        } else if (_stricmp(argv[i], "--pacer=auto") == 0) {
+            cliPacer = "AUTO";
+        } else if (_stricmp(argv[i], "--pacer=hybrid") == 0) {
+            cliPacer = "HYBRID";
+        } else if (_stricmp(argv[i], "--pacer=spin") == 0) {
+            cliPacer = "SPIN";
         }
     }
 
@@ -68,6 +83,8 @@ int main(int argc, char* argv[]) {
     }
 
     ModConfig cfg = LoadConfig();
+    if (!cliPipeline.empty()) cfg.displayPipeline = cliPipeline;
+    if (!cliPacer.empty()) cfg.pacerMode = cliPacer;
     ResolveUiLanguage(cfg.language, cliLang, resetLang, nonInteractive);
 
     SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
@@ -102,7 +119,14 @@ int main(int argc, char* argv[]) {
     // [2/5] Preflight Hardware Topology, Monitor Hz & VRR Audit
     int monitorHz = DetectMaxMonitorHz();
     int targetFps = ComputeSafeTargetFps(cfg, monitorHz);
-    RunVrrPreflight(cfg, nonInteractive, *proof);
+    VrrAuditResult vrrRes = RunVrrPreflight(cfg, nonInteractive, *proof);
+    if (vrrRes.useOsFlipUpgrade) {
+        ConPrint(TR("        -> Display Pipeline   : AMD Win11 OS Flip Upgrade (Native FreeSync/VRR)\n",
+                    "        -> \xD0\x92\xD1\x8B\xD0\xB2\xD0\xBE\xD0\xB4 DX11         : AMD Win11 OS Flip Upgrade (\xD0\xBD\xD0\xB0\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD1\x8B\xD0\xB9 FreeSync/VRR)\n"));
+    } else if (vrrRes.preflightPlan.policyReason == "clamped_pre_22h2") {
+        ConPrint(TR("        -> Display Pipeline   : DirectX 11 Flip Model (Win11 22H2+ required for OS Upgrade)\n",
+                    "        -> \xD0\x92\xD1\x8B\xD0\xB2\xD0\xBE\xD0\xB4 DX11         : DirectX 11 Flip Model (\xD0\xB4\xD0\xBB\xD1\x8F OS Upgrade \xD1\x82\xD1\x80\xD0\xB5\xD0\xB1\xD1\x83\xD0\xB5\xD1\x82\xD1\x81\xD1\x8F Win11 22H2+)\n"));
+    }
     {
         std::ostringstream os;
         os << TR("        -> Display Refresh    : ",
@@ -140,12 +164,40 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    auto makePolicyInput = [&](const std::string& sessOverride, SwapTokenState exeSwapBefore, bool osFlipConfirmed,
+                               bool isAttached, UmdVendor liveUmd, bool liveWin10AlreadyPatched) -> PipelinePolicyInput {
+        PipelinePolicyInput pin{};
+        pin.osMajor = vrrRes.osMajor;
+        pin.osBuild = vrrRes.osBuild;
+        pin.renderVendorId = vrrRes.renderVendorId;
+        pin.primaryVendorId = vrrRes.primaryAdapterVendorId;
+        pin.hasNvidiaGpu = vrrRes.hasNvidiaGpu;
+        pin.hasAmdGpu = vrrRes.hasAmdGpu;
+        pin.hasAmdDgpu = vrrRes.hasAmdDgpu;
+        pin.isHybridIgpuDisplay = vrrRes.isHybridIgpuDisplay;
+        pin.cfgPipeline = cfg.displayPipeline;
+        pin.sessionPipelineOverride = sessOverride;
+        pin.globalSwapBefore = vrrRes.globalSwapBefore;
+        pin.exeSwapBefore = exeSwapBefore;
+        pin.osFlipConfirmedActive = osFlipConfirmed;
+        pin.isAttached = isAttached;
+        pin.liveUmd = liveUmd;
+        pin.liveWin10AlreadyPatched = liveWin10AlreadyPatched;
+        return pin;
+    };
+
     // [3/5]..[5/5] Multi store client launch, patching, and interactive client switcher loop
     std::string nextSelectedStore;
+    std::string sessionPipelineOverride;
+    bool forceRelaunchSelected = false;
+    DWORD relaunchOldPid = 0;
+    std::wstring relaunchFallbackExe;
     int lastExitCode = 0;
     while (true) {
         ConPrint(TR("  [3/5] Client Selection      : Scanning installed World of Tanks Blitz editions...\n",
                     "  [3/5] \xD0\x92\xD1\x8B\xD0\xB1\xD0\xBE\xD1\x80 \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82\xD0\xB0         : \xD0\x9F\xD0\xBE\xD0\xB8\xD1\x81\xD0\xBA \xD1\x83\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xBD\xD1\x8B\xD1\x85 \xD0\xB2\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD0\xB9 World of Tanks Blitz...\n"));
+        DisplayPipelinePlan prePlan = ResolveDisplayPipelinePolicy(
+            makePolicyInput(sessionPipelineOverride, SwapTokenState::Missing, true, false, UmdVendor::Unknown, false));
         ClientInventory inv = DiscoverClients();
         std::string selectedStore = nextSelectedStore.empty()
             ? SelectTargetClient(cfg, inv, nonInteractive)
@@ -153,25 +205,53 @@ int main(int argc, char* argv[]) {
         nextSelectedStore.clear();
         std::string launchedStore = "ATTACHED";
         DWORD pid = 0;
+        DWORD ignorePid = 0;
+        bool isAttachedRun = false;
+        bool exeSwapCaptured = false;
+        SwapTokenState exeSwapBefore = SwapTokenState::Missing;
 
         if (selectedStore.empty()) {
             SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
             ConPrint(TR("  [!] No supported World of Tanks Blitz client detected. Start the game manually and retry.\n",
                         "  [!] \xD0\x9F\xD0\xBE\xD0\xB4\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6\xD0\xB8\xD0\xB2\xD0\xB0\xD0\xB5\xD0\xBC\xD1\x8B\xD0\xB9 \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82 World of Tanks Blitz \xD0\xBD\xD0\xB5 \xD0\xBD\xD0\xB0\xD0\xB9\xD0\xB4\xD0\xB5\xD0\xBD. \xD0\x97\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x83 \xD0\xB2\xD1\x80\xD1\x83\xD1\x87\xD0\xBD\xD1\x83\xD1\x8E.\n"));
             SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+        } else if (forceRelaunchSelected) {
+            HANDLE dummyH = NULL;
+            ignorePid = relaunchOldPid;
+            if (TerminateAndRelaunchClient(selectedStore, relaunchOldPid, dummyH, inv,
+                                           prePlan.allowSwapEffectUpgradeWrite, nullptr, relaunchFallbackExe)) {
+                launchedStore = selectedStore;
+                isAttachedRun = false;
+                exeSwapBefore = prePlan.allowSwapEffectUpgradeWrite ? SwapTokenState::Enabled : SwapTokenState::Missing;
+                exeSwapCaptured = true;
+                ConPrint(TR("        -> Clean Relaunch     : ",
+                            "        -> \xD0\xA7\xD0\xB8\xD1\x81\xD1\x82\xD1\x8B\xD0\xB9 \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA  : ") +
+                         selectedStore + "...\n");
+            } else {
+                SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
+                ConPrint(TR("  [!] Could not relaunch ", "  [!] \xD0\x9D\xD0\xB5 \xD1\x83\xD0\xB4\xD0\xB0\xD0\xBB\xD0\xBE\xD1\x81\xD1\x8C \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD1\x8C ") +
+                         selectedStore +
+                         TR(". Please start it manually.\n",
+                            ". \xD0\x9F\xD0\xBE\xD0\xB6\xD0\xB0\xD0\xBB\xD1\x83\xD0\xB9\xD1\x81\xD1\x82\xD0\xB0, \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xB5\xD0\xB3\xD0\xBE \xD0\xB2\xD1\x80\xD1\x83\xD1\x87\xD0\xBD\xD1\x83\xD1\x8E.\n"));
+                SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+            }
+            forceRelaunchSelected = false;
+            relaunchOldPid = 0;
+            relaunchFallbackExe.clear();
         } else {
             pid = FindWotbPid(selectedStore);
             if (pid != 0) {
+                isAttachedRun = true;
                 launchedStore = selectedStore + "_ATTACHED";
-                if (selectedStore == "STEAM" && !inv.steamExe.empty()) {
-                    EnsureExeGpuPreferences(inv.steamExe);
-                }
                 ConPrint(TR("        -> Selected Client    : ",
                             "        -> \xD0\x92\xD1\x8B\xD0\xB1\xD1\x80\xD0\xB0\xD0\xBD\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82   : ") +
                          selectedStore +
                          TR(" (Attached to PID ", " (\xD0\x9F\xD0\xBE\xD0\xB4\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB5\xD0\xBD\xD0\xBE \xD0\xBA PID ") +
                          std::to_string(pid) + ")\n");
-            } else if (LaunchSpecificStore(selectedStore, inv)) {
+            } else if (LaunchSpecificStore(selectedStore, inv, prePlan.allowSwapEffectUpgradeWrite)) {
+                isAttachedRun = false;
+                exeSwapBefore = prePlan.allowSwapEffectUpgradeWrite ? SwapTokenState::Enabled : SwapTokenState::Missing;
+                exeSwapCaptured = true;
                 launchedStore = selectedStore;
                 ConPrint(TR("        -> Launching Client   : ",
                             "        -> \xD0\x97\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82\xD0\xB0     : ") +
@@ -191,13 +271,14 @@ int main(int argc, char* argv[]) {
         bool is64 = true;
         uint32_t textRva = 0, textSz = 0, rdataRva = 0, rdataSz = 0, impRva = 0, impSz = 0;
         ModSessionState sess{};
+        DisplayPipelinePlan activePlan = prePlan;
+        std::wstring liveExePath;
         std::vector<uint8_t> txtBuf;
         RdataSlice rdata{};
         Kernel32Iat iat{};
         PatchReport report{};
         bool allOk = false;
         bool trialGuardAborted = false;
-        DWORD ignorePid = 0;
         std::string pidStoreFilter = selectedStore.empty() ? std::string("AUTO") : selectedStore;
 
         for (int syncPass = 0; syncPass < 2; ++syncPass) {
@@ -325,6 +406,7 @@ int main(int argc, char* argv[]) {
             sess.pid = pid;
             sess.baseAddr = baseAddr;
             sess.is64 = is64;
+            sess.forceSpinPacer = (cfg.pacerMode == "SPIN");
 
             // [5/5] Single read .text AOB scan + Patch + Verification
             ConPrint(TR("  [5/5] Engine & Precision Aim: Scanning ",
@@ -335,7 +417,36 @@ int main(int argc, char* argv[]) {
                      TR(" modules...\n", " \xD0\xBC\xD0\xBE\xD0\xB4\xD1\x83\xD0\xBB\xD0\xB5\xD0\xB9...\n"));
 
             report = PatchReport{};
-            ApplySystemPerformanceOptimizations(hProc, pid, &sess);
+            UmdVendor liveUmd = DetectProcessLoadedUmdVendor(pid);
+            SwapTokenState liveExeSwapBefore = SwapTokenState::Missing;
+            bool regOk = false;
+            ApplySystemPerformanceOptimizations(hProc, pid, &sess, prePlan.allowSwapEffectUpgradeWrite,
+                                                &liveExeSwapBefore, &regOk);
+            if (!exeSwapCaptured) {
+                exeSwapBefore = liveExeSwapBefore;
+                exeSwapCaptured = true;
+            }
+
+            bool osFlipConfirmed = false;
+            liveExePath.clear();
+            {
+                wchar_t curExePath[MAX_PATH * 2]{};
+                DWORD curExeLen = static_cast<DWORD>(sizeof(curExePath) / sizeof(curExePath[0]));
+                if (runtime::DynQueryFullProcessImageNameW(hProc, 0, curExePath, &curExeLen) && curExeLen > 0) {
+                    liveExePath = curExePath;
+                }
+            }
+            if (prePlan.allowSwapEffectUpgradeWrite) {
+                SwapTokenState curExeSwap = !liveExePath.empty()
+                    ? InspectSwapEffectToken(ReadExeGpuPreferences(liveExePath))
+                    : SwapTokenState::Missing;
+                SwapTokenState curGlobalSwap = InspectSwapEffectToken(ReadWinVrrReg());
+                osFlipConfirmed = IsOsFlipEffectivelyEnabled(curExeSwap, curGlobalSwap);
+            }
+
+            activePlan = ResolveDisplayPipelinePolicy(
+                makePolicyInput(sessionPipelineOverride, exeSwapBefore, osFlipConfirmed, isAttachedRun, liveUmd, false));
+            sess.skipWin10Patch = activePlan.skipWin10Patch;
 
             txtBuf.assign(textSz, 0);
             SIZE_T br = 0;
@@ -367,6 +478,9 @@ int main(int argc, char* argv[]) {
                 : ApplyPatchesX86(hProc, baseAddr, txtBuf, textRva, iat,
                                   static_cast<uint32_t>(targetFps), report, *proof, &sess, rdataPtr, &LoadOrFetchSignedSigManifest);
 
+            activePlan = ResolveDisplayPipelinePolicy(
+                makePolicyInput(sessionPipelineOverride, exeSwapBefore, osFlipConfirmed, isAttachedRun, liveUmd, sess.legacyWin10Patched));
+
             // Safeguard: never consume Free Test Drive minutes if core FPS or Frame Pacer failed
             if (auth.trialActive && (!report.fpsCoreOk || !report.pacerOk)) {
                 RevertModEffects(sess);
@@ -392,90 +506,139 @@ int main(int argc, char* argv[]) {
 
             if (allOk && report.failCount == 0) {
                 SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-                ConPrint(TR("\n  [SUCCESS] All Engine, Frame Pacing, 1:1 Aim & Spotting optimizations active!\n",
-                            "\n  [\xD0\xA3\xD0\xA1\xD0\x9F\xD0\x95\xD0\xA5] \xD0\x92\xD1\x81\xD0\xB5 \xD0\xBE\xD0\xBF\xD1\x82\xD0\xB8\xD0\xBC\xD0\xB8\xD0\xB7\xD0\xB0\xD1\x86\xD0\xB8\xD0\xB8 \xD0\xB4\xD0\xB2\xD0\xB8\xD0\xB6\xD0\xBA\xD0\xB0, \xD1\x84\xD1\x80\xD0\xB5\xD0\xB9\xD0\xBC\xD0\xBF\xD0\xB5\xD0\xB9\xD1\x81\xD0\xB8\xD0\xBD\xD0\xB3\xD0\xB0, \xD0\xB0\xD0\xB8\xD0\xBC\xD0\xB0 1:1 \xD0\xB8 \xD0\xB7\xD0\xB0\xD1\x81\xD0\xB2\xD0\xB5\xD1\x82\xD0\xB0 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD1\x8B!\n"));
-            } else if (report.okCount > 0) {
-                SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-                ConPrint(TR("\n  [PARTIAL] Some optimization modules were skipped on this game build.\n",
-                            "\n  [\xD0\xA7\xD0\x90\xD0\xA1\xD0\xA2\xD0\x98\xD0\xA7\xD0\x9D\xD0\x9E] \xD0\xA7\xD0\xB0\xD1\x81\xD1\x82\xD1\x8C \xD0\xBC\xD0\xBE\xD0\xB4\xD1\x83\xD0\xBB\xD0\xB5\xD0\xB9 \xD0\xBE\xD0\xBF\xD1\x82\xD0\xB8\xD0\xBC\xD0\xB8\xD0\xB7\xD0\xB0\xD1\x86\xD0\xB8\xD0\xB8 \xD0\xBF\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB0 \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB9 \xD0\xB2\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD0\xB8 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x8B.\n"));
+                ConPrint(TR("\n  [SUCCESS] All engine optimizations are applied\n",
+                            "\n  [\xD0\xA3\xD0\xA1\xD0\x9F\xD0\x95\xD0\xA5] \xD0\x92\xD1\x81\xD0\xB5 \xD0\xBE\xD0\xBF\xD1\x82\xD0\xB8\xD0\xBC\xD0\xB8\xD0\xB7\xD0\xB0\xD1\x86\xD0\xB8\xD0\xB8 \xD0\xB4\xD0\xB2\xD0\xB8\xD0\xB6\xD0\xBA\xD0\xB0 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB5\xD0\xBD\xD1\x8B\n"));
+                if (report.usedRemoteHotfix) {
+                    SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
+                    ConPrint(TR("  -> Signature Hotfix    : Signed cr1m.net update applied automatically\n",
+                                "  -> \xD0\xA5\xD0\xBE\xD1\x82\xD1\x84\xD0\xB8\xD0\xBA\xD1\x81 \xD1\x81\xD0\xB8\xD0\xB3\xD0\xBD\xD0\xB0\xD1\x82\xD1\x83\xD1\x80   : \xD0\x9F\xD0\xBE\xD0\xB4\xD0\xBF\xD0\xB8\xD1\x81\xD0\xB0\xD0\xBD\xD0\xBD\xD0\xBE\xD0\xB5 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 cr1m.net \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xBE\n"));
+                }
+                if (!report.newerVersionAvailable.empty()) {
+                    SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
+                    ConPrint(TR("  -> Update Available    : CR1M Pro Mod v",
+                                "  -> \xD0\x94\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xBD\xD0\xBE \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 : CR1M Pro Mod v") +
+                             report.newerVersionAvailable + "\n");
+                    ConPrint(TR("  -> Check for updates   : https://cr1m.net/test-drive\n",
+                                "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/test-drive\n"));
+                }
+                ConPrint("\n");
             } else {
-                SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
-                ConPrint(TR("\n  [FAILED] Game engine updated and signatures did not match this build.\n",
-                            "\n  [\xD0\x9E\xD0\xA8\xD0\x98\xD0\x91\xD0\x9A\xD0\x90] \xD0\x98\xD0\xB3\xD1\x80\xD0\xB0 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD0\xBB\xD0\xB0\xD1\x81\xD1\x8C, \xD0\xB8 \xD1\x81\xD0\xB8\xD0\xB3\xD0\xBD\xD0\xB0\xD1\x82\xD1\x83\xD1\x80\xD1\x8B \xD0\xBD\xD0\xB5 \xD1\x81\xD0\xBE\xD0\xB2\xD0\xBF\xD0\xB0\xD0\xBB\xD0\xB8 \xD1\x81 \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB9 \xD1\x81\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xBE\xD0\xB9.\n"));
-            }
-            ConPrint(TR("  -> Client Edition      : ", "  -> \xD0\x92\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD1\x8F \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82\xD0\xB0      : ") +
-                     launchedStore + " (" + (is64 ? std::string("x64") : std::string("x86 WOW64")) +
-                     ", PID " + std::to_string(pid) + ")\n");
-            if (report.fpsCoreOk && report.pacerOk) {
-                ConPrint(TR("  -> Target Framerate    : ", "  -> \xD0\xA6\xD0\xB5\xD0\xBB\xD0\xB5\xD0\xB2\xD0\xBE\xD0\xB9 FPS         : ") +
-                         std::to_string(targetFps) +
-                         TR(" FPS (Precision Frame Pacer)\n",
-                            " FPS (\xD1\x82\xD0\xBE\xD1\x87\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xBF\xD0\xB5\xD0\xB9\xD1\x81\xD0\xB5\xD1\x80 \xD0\xBA\xD0\xB0\xD0\xB4\xD1\x80\xD0\xBE\xD0\xB2)\n"));
-            } else if (report.fpsCoreOk) {
-                ConPrint(TR("  -> Target Framerate    : ", "  -> \xD0\xA6\xD0\xB5\xD0\xBB\xD0\xB5\xD0\xB2\xD0\xBE\xD0\xB9 FPS         : ") +
-                         std::to_string(targetFps) +
-                         TR(" FPS (Cap Unlocked; Frame Pacer Skipped)\n",
-                            " FPS (\xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x81\xD0\xBD\xD1\x8F\xD1\x82; \xD0\xBF\xD0\xB5\xD0\xB9\xD1\x81\xD0\xB5\xD1\x80 \xD0\xBF\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD)\n"));
-            } else {
-                ConPrint(TR("  -> Target Framerate    : Skipped on this game build\n",
-                            "  -> \xD0\xA6\xD0\xB5\xD0\xBB\xD0\xB5\xD0\xB2\xD0\xBE\xD0\xB9 FPS         : \xD0\x9F\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB9 \xD0\xB2\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD0\xB8 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x8B\n"));
-            }
-            if (report.aimOk) {
-                ConPrint(TR("  -> Precision Mouse Aim : 1:1 Linear Response Active\n",
-                            "  -> \xD0\xA2\xD0\xBE\xD1\x87\xD0\xBD\xD0\xBE\xD1\x81\xD1\x82\xD1\x8C \xD0\xBC\xD1\x8B\xD1\x88\xD0\xB8 1:1   : \xD0\x9B\xD0\xB8\xD0\xBD\xD0\xB5\xD0\xB9\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB\xD0\xB8\xD0\xBA 1:1 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB5\xD0\xBD\n"));
-            } else {
-                ConPrint(TR("  -> Precision Mouse Aim : Skipped on this game build\n",
-                            "  -> \xD0\xA2\xD0\xBE\xD1\x87\xD0\xBD\xD0\xBE\xD1\x81\xD1\x82\xD1\x8C \xD0\xBC\xD1\x8B\xD1\x88\xD0\xB8 1:1   : \xD0\x9F\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB0 \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB9 \xD0\xB2\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD0\xB8 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x8B\n"));
-            }
-            if (report.spottingOk) {
-                ConPrint(TR("  -> Spotting Smoothness : Active (Stutter Reduction)\n",
-                            "  -> \xD0\x9F\xD0\xBB\xD0\xB0\xD0\xB2\xD0\xBD\xD0\xBE\xD1\x81\xD1\x82\xD1\x8C \xD0\xB7\xD0\xB0\xD1\x81\xD0\xB2\xD0\xB5\xD1\x82\xD0\xB0   : \xD0\x90\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD0\xB0 (\xD1\x83\xD1\x81\xD1\x82\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xBC\xD0\xB8\xD0\xBA\xD1\x80\xD0\xBE\xD1\x84\xD1\x80\xD0\xB8\xD0\xB7\xD0\xBE\xD0\xB2)\n"));
-            } else {
-                ConPrint(TR("  -> Spotting Smoothness : Skipped on this game build\n",
-                            "  -> \xD0\x9F\xD0\xBB\xD0\xB0\xD0\xB2\xD0\xBD\xD0\xBE\xD1\x81\xD1\x82\xD1\x8C \xD0\xB7\xD0\xB0\xD1\x81\xD0\xB2\xD0\xB5\xD1\x82\xD0\xB0   : \xD0\x9F\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB0 \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB9 \xD0\xB2\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD0\xB8 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x8B\n"));
-            }
-            if (report.usedRemoteHotfix) {
-                SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
-                ConPrint(TR("  -> Signature Hotfix    : Signed cr1m.net update applied automatically\n",
-                            "  -> \xD0\xA5\xD0\xBE\xD1\x82\xD1\x84\xD0\xB8\xD0\xBA\xD1\x81 \xD1\x81\xD0\xB8\xD0\xB3\xD0\xBD\xD0\xB0\xD1\x82\xD1\x83\xD1\x80   : \xD0\x9F\xD0\xBE\xD0\xB4\xD0\xBF\xD0\xB8\xD1\x81\xD0\xB0\xD0\xBD\xD0\xBD\xD0\xBE\xD0\xB5 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 cr1m.net \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xBE\n"));
-            }
-            if (!allOk || report.failCount > 0 || !report.newerVersionAvailable.empty()) {
+                if (report.okCount > 0) {
+                    SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+                    ConPrint(TR("\n  [PARTIAL] Some optimization modules were skipped on this game build.\n",
+                                "\n  [\xD0\xA7\xD0\x90\xD0\xA1\xD0\xA2\xD0\x98\xD0\xA7\xD0\x9D\xD0\x9E] \xD0\xA7\xD0\xB0\xD1\x81\xD1\x82\xD1\x8C \xD0\xBC\xD0\xBE\xD0\xB4\xD1\x83\xD0\xBB\xD0\xB5\xD0\xB9 \xD0\xBE\xD0\xBF\xD1\x82\xD0\xB8\xD0\xBC\xD0\xB8\xD0\xB7\xD0\xB0\xD1\x86\xD0\xB8\xD0\xB8 \xD0\xBF\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB0 \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB9 \xD0\xB2\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD0\xB8 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x8B.\n"));
+                } else {
+                    SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
+                    ConPrint(TR("\n  [FAILED] Game engine updated and signatures did not match this build.\n",
+                                "\n  [\xD0\x9E\xD0\xA8\xD0\x98\xD0\x91\xD0\x9A\xD0\x90] \xD0\x98\xD0\xB3\xD1\x80\xD0\xB0 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD0\xBB\xD0\xB0\xD1\x81\xD1\x8C, \xD0\xB8 \xD1\x81\xD0\xB8\xD0\xB3\xD0\xBD\xD0\xB0\xD1\x82\xD1\x83\xD1\x80\xD1\x8B \xD0\xBD\xD0\xB5 \xD1\x81\xD0\xBE\xD0\xB2\xD0\xBF\xD0\xB0\xD0\xBB\xD0\xB8 \xD1\x81 \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB9 \xD1\x81\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xBE\xD0\xB9.\n"));
+                }
+                ConPrint(TR("  -> Client Edition      : ", "  -> \xD0\x92\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD1\x8F \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82\xD0\xB0      : ") +
+                         launchedStore + " (" + (is64 ? std::string("x64") : std::string("x86 WOW64")) +
+                         ", PID " + std::to_string(pid) + ")\n");
+                if (report.fpsCoreOk && report.pacerOk) {
+                    ConPrint(TR("  -> Target Framerate    : ", "  -> \xD0\xA6\xD0\xB5\xD0\xBB\xD0\xB5\xD0\xB2\xD0\xBE\xD0\xB9 FPS         : ") +
+                             std::to_string(targetFps) +
+                             TR(" FPS (Precision Frame Pacer)\n",
+                                " FPS (\xD1\x82\xD0\xBE\xD1\x87\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xBF\xD0\xB5\xD0\xB9\xD1\x81\xD0\xB5\xD1\x80 \xD0\xBA\xD0\xB0\xD0\xB4\xD1\x80\xD0\xBE\xD0\xB2)\n"));
+                } else if (report.fpsCoreOk) {
+                    ConPrint(TR("  -> Target Framerate    : ", "  -> \xD0\xA6\xD0\xB5\xD0\xBB\xD0\xB5\xD0\xB2\xD0\xBE\xD0\xB9 FPS         : ") +
+                             std::to_string(targetFps) +
+                             TR(" FPS (Cap Unlocked; Frame Pacer Skipped)\n",
+                                " FPS (\xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x81\xD0\xBD\xD1\x8F\xD1\x82; \xD0\xBF\xD0\xB5\xD0\xB9\xD1\x81\xD0\xB5\xD1\x80 \xD0\xBF\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD)\n"));
+                } else {
+                    ConPrint(TR("  -> Target Framerate    : Skipped on this game build\n",
+                                "  -> \xD0\xA6\xD0\xB5\xD0\xBB\xD0\xB5\xD0\xB2\xD0\xBE\xD0\xB9 FPS         : \xD0\x9F\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB9 \xD0\xB2\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD0\xB8 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x8B\n"));
+                }
+                if (report.aimOk) {
+                    ConPrint(TR("  -> Precision Mouse Aim : 1:1 Linear Response Active\n",
+                                "  -> \xD0\xA2\xD0\xBE\xD1\x87\xD0\xBD\xD0\xBE\xD1\x81\xD1\x82\xD1\x8C \xD0\xBC\xD1\x8B\xD1\x88\xD0\xB8 1:1   : \xD0\x9B\xD0\xB8\xD0\xBD\xD0\xB5\xD0\xB9\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB\xD0\xB8\xD0\xBA 1:1 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB5\xD0\xBD\n"));
+                } else {
+                    ConPrint(TR("  -> Precision Mouse Aim : Skipped on this game build\n",
+                                "  -> \xD0\xA2\xD0\xBE\xD1\x87\xD0\xBD\xD0\xBE\xD1\x81\xD1\x82\xD1\x8C \xD0\xBC\xD1\x8B\xD1\x88\xD0\xB8 1:1   : \xD0\x9F\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB0 \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB9 \xD0\xB2\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD0\xB8 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x8B\n"));
+                }
+                if (report.spottingOk) {
+                    ConPrint(TR("  -> Spotting Smoothness : Active (Stutter Reduction)\n",
+                                "  -> \xD0\x9F\xD0\xBB\xD0\xB0\xD0\xB2\xD0\xBD\xD0\xBE\xD1\x81\xD1\x82\xD1\x8C \xD0\xB7\xD0\xB0\xD1\x81\xD0\xB2\xD0\xB5\xD1\x82\xD0\xB0   : \xD0\x90\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD0\xB0 (\xD1\x83\xD1\x81\xD1\x82\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xBC\xD0\xB8\xD0\xBA\xD1\x80\xD0\xBE\xD1\x84\xD1\x80\xD0\xB8\xD0\xB7\xD0\xBE\xD0\xB2)\n"));
+                } else {
+                    ConPrint(TR("  -> Spotting Smoothness : Skipped on this game build\n",
+                                "  -> \xD0\x9F\xD0\xBB\xD0\xB0\xD0\xB2\xD0\xBD\xD0\xBE\xD1\x81\xD1\x82\xD1\x8C \xD0\xB7\xD0\xB0\xD1\x81\xD0\xB2\xD0\xB5\xD1\x82\xD0\xB0   : \xD0\x9F\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB0 \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB9 \xD0\xB2\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD0\xB8 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x8B\n"));
+                }
+                if (report.usedRemoteHotfix) {
+                    SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
+                    ConPrint(TR("  -> Signature Hotfix    : Signed cr1m.net update applied automatically\n",
+                                "  -> \xD0\xA5\xD0\xBE\xD1\x82\xD1\x84\xD0\xB8\xD0\xBA\xD1\x81 \xD1\x81\xD0\xB8\xD0\xB3\xD0\xBD\xD0\xB0\xD1\x82\xD1\x83\xD1\x80   : \xD0\x9F\xD0\xBE\xD0\xB4\xD0\xBF\xD0\xB8\xD1\x81\xD0\xB0\xD0\xBD\xD0\xBD\xD0\xBE\xD0\xB5 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 cr1m.net \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xBE\n"));
+                }
                 SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
                 if (!report.newerVersionAvailable.empty()) {
                     ConPrint(TR("  -> Update Available    : CR1M Pro Mod v",
                                 "  -> \xD0\x94\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xBD\xD0\xBE \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 : CR1M Pro Mod v") +
                              report.newerVersionAvailable + "\n");
                 }
-                ConPrint(TR("  -> Check for updates   : https://cr1m.net/test-drive\n",
-                            "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/test-drive\n"));
+                ConPrint(TR("  -> Check for updates   : https://cr1m.net/test-drive\n\n",
+                            "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/test-drive\n\n"));
             }
-            ConPrint("\n");
             SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
             lastExitCode = (allOk && report.failCount == 0) ? 0 : 2;
 
-            // Steam only attach safeguard: never runs for WGC, MS Store, fresh Steam launch, or already modded Steam
-            if (syncPass == 0 && launchedStore == "STEAM_ATTACHED" && sess.win10WasUnpatched) {
+            // Unified stale-attach / GPU-mismatch safeguard across WGC, Steam, and MS Store
+            bool steamVanillaAttach = (launchedStore == "STEAM_ATTACHED" && sess.win10WasUnpatched && !activePlan.needsCleanRelaunch);
+            if (syncPass == 0 && (activePlan.needsCleanRelaunch || steamVanillaAttach)) {
+                std::string relaunchStore = selectedStore;
+                if (relaunchStore.empty()) {
+                    if (is64) relaunchStore = "MSSTORE";
+                    else if (launchedStore.find("STEAM") != std::string::npos) relaunchStore = "STEAM";
+                    else relaunchStore = "WGC";
+                }
+                bool canRelaunch = CanLaunchStore(relaunchStore, inv, liveExePath);
+
                 SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-                ConPrint(TR("  [!] Steam Attach Note: Steam Blitz was already running before CR1M Pro Mod.\n",
-                            "  [!] \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x87\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 Steam: Blitz \xD0\xB1\xD1\x8B\xD0\xBB \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD \xD0\xB4\xD0\xBE \xD0\xBE\xD1\x82\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82\xD0\xB8\xD1\x8F CR1M Pro Mod.\n"));
-                ConPrint(TR("      DX11 initialized before Flip flags; launching via CR1M Pro Mod guarantees Flip.\n",
-                            "      DX11 \xD0\xB8\xD0\xBD\xD0\xB8\xD1\x86\xD0\xB8\xD0\xB0\xD0\xBB\xD0\xB8\xD0\xB7\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBB\xD1\x81\xD1\x8F \xD0\xB4\xD0\xBE \xD1\x84\xD0\xBB\xD0\xB0\xD0\xB3\xD0\xBE\xD0\xB2 Flip; \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA \xD1\x87\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7 CR1M Pro Mod \xD0\xB3\xD0\xB0\xD1\x80\xD0\xB0\xD0\xBD\xD1\x82\xD0\xB8\xD1\x80\xD1\x83\xD0\xB5\xD1\x82 Flip.\n"));
+                if (activePlan.gpuMismatchNeedsRelaunch) {
+                    ConPrint(TR("  [!] GPU Mismatch Detected: Blitz initialized on the integrated AMD GPU instead of your NVIDIA GPU.\n",
+                                "  [!] \xD0\x9D\xD0\xB5\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBD\xD1\x8B\xD0\xB9 GPU: Blitz \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD0\xBB\xD1\x81\xD1\x8F \xD0\xBD\xD0\xB0 \xD0\xB2\xD1\x81\xD1\x82\xD1\x80\xD0\xBE\xD0\xB5\xD0\xBD\xD0\xBD\xD0\xBE\xD0\xB9 \xD0\xB3\xD1\x80\xD0\xB0\xD1\x84\xD0\xB8\xD0\xBA\xD0\xB5 AMD \xD0\xB2\xD0\xBC\xD0\xB5\xD1\x81\xD1\x82\xD0\xBE \xD0\xB2\xD0\xB8\xD0\xB4\xD0\xB5\xD0\xBE\xD0\xBA\xD0\xB0\xD1\x80\xD1\x82\xD1\x8B NVIDIA.\n"));
+                    ConPrint(TR("      High-Performance GPU preference is now saved; relaunch cleanly to run on NVIDIA.\n",
+                                "      \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBE\xD1\x80\xD0\xB8\xD1\x82\xD0\xB5\xD1\x82 NVIDIA \xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD1\x91\xD0\xBD; \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x83 \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F \xD0\xBD\xD0\xB0 NVIDIA.\n"));
+                } else if (activePlan.relaunchReason == "legacy_patched") {
+                    ConPrint(TR("  [!] AMD Win11 Note: This running Blitz session still has an older rWin10 Flip patch active.\n",
+                                "  [!] \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x87\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 AMD Win11: \xD0\x92 \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD\xD0\xBD\xD0\xBE\xD0\xB9 \xD0\xB8\xD0\xB3\xD1\x80\xD0\xB5 \xD0\xB5\xD1\x89\xD1\x91 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB5\xD0\xBD \xD1\x81\xD1\x82\xD0\xB0\xD1\x80\xD1\x8B\xD0\xB9 \xD0\xBF\xD0\xB0\xD1\x82\xD1\x87 rWin10 Flip.\n"));
+                    ConPrint(TR("      A clean relaunch activates native Win11 OS Flip Upgrade for smooth FreeSync.\n",
+                                "      \xD0\xA7\xD0\xB8\xD1\x81\xD1\x82\xD1\x8B\xD0\xB9 \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA \xD0\xB2\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB8\xD1\x82 \xD0\xBD\xD0\xB0\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD1\x8B\xD0\xB9 Win11 OS Flip Upgrade \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBF\xD0\xBB\xD0\xB0\xD0\xB2\xD0\xBD\xD0\xBE\xD0\xB3\xD0\xBE FreeSync.\n"));
+                } else if (activePlan.relaunchReason == "swap_not_set") {
+                    ConPrint(TR("  [!] AMD Win11 Note: Blitz started before Win11 OS Flip Upgrade flags were registered.\n",
+                                "  [!] \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x87\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 AMD Win11: \xD0\x98\xD0\xB3\xD1\x80\xD0\xB0 \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD0\xBB\xD0\xB0\xD1\x81\xD1\x8C \xD0\xB4\xD0\xBE \xD0\xB7\xD0\xB0\xD0\xBF\xD0\xB8\xD1\x81\xD0\xB8 \xD1\x84\xD0\xBB\xD0\xB0\xD0\xB3\xD0\xBE\xD0\xB2 Win11 OS Flip Upgrade.\n"));
+                    ConPrint(TR("      Flags are now saved; relaunch cleanly so DX11 initializes with native FreeSync/Flip.\n",
+                                "      \xD0\xA4\xD0\xBB\xD0\xB0\xD0\xB3\xD0\xB8 \xD1\x83\xD0\xB6\xD0\xB5 \xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBD\xD1\x8B; \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x83 \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB0\xD1\x86\xD0\xB8\xD0\xB8 \xD0\xBD\xD0\xB0\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD0\xBE\xD0\xB3\xD0\xBE FreeSync/Flip.\n"));
+                } else {
+                    ConPrint(TR("  [!] Steam Attach Note: Steam Blitz was already running before CR1M Pro Mod.\n",
+                                "  [!] \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x87\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 Steam: Blitz \xD0\xB1\xD1\x8B\xD0\xBB \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x89\xD0\xB5\xD0\xBD \xD0\xB4\xD0\xBE \xD0\xBE\xD1\x82\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82\xD0\xB8\xD1\x8F CR1M Pro Mod.\n"));
+                    ConPrint(TR("      DX11 initialized before Flip flags; launching via CR1M Pro Mod guarantees Flip.\n",
+                                "      DX11 \xD0\xB8\xD0\xBD\xD0\xB8\xD1\x86\xD0\xB8\xD0\xB0\xD0\xBB\xD0\xB8\xD0\xB7\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBB\xD1\x81\xD1\x8F \xD0\xB4\xD0\xBE \xD1\x84\xD0\xBB\xD0\xB0\xD0\xB3\xD0\xBE\xD0\xB2 Flip; \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA \xD1\x87\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7 CR1M Pro Mod \xD0\xB3\xD0\xB0\xD1\x80\xD0\xB0\xD0\xBD\xD1\x82\xD0\xB8\xD1\x80\xD1\x83\xD0\xB5\xD1\x82 Flip.\n"));
+                }
                 SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
 
-                if (!nonInteractive && !inv.steamExe.empty()) {
-                    ConPrint(TR("  Relaunch Steam Blitz fresh via CR1M Pro Mod now? [R = Relaunch / ENTER = Keep Attached]: ",
-                                "  \xD0\x9F\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD1\x8C Steam Blitz \xD1\x87\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7 CR1M Pro Mod \xD1\x81\xD0\xB5\xD0\xB9\xD1\x87\xD0\xB0\xD1\x81? [R = \xD0\x9F\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD1\x8C / ENTER = \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB4\xD0\xBE\xD0\xBB\xD0\xB6\xD0\xB8\xD1\x82\xD1\x8C]: "));
+                if (!nonInteractive && canRelaunch) {
+                    ConPrint(TR("  Relaunch ", "  \xD0\x9F\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD1\x8C ") + relaunchStore +
+                             TR(" Blitz cleanly via CR1M Pro Mod now? [R = Relaunch / ENTER = Keep Attached]: ",
+                                " Blitz \xD1\x87\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7 CR1M Pro Mod \xD1\x81\xD0\xB5\xD0\xB9\xD1\x87\xD0\xB0\xD1\x81? [R = \xD0\x9F\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD1\x8C / ENTER = \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB4\xD0\xBE\xD0\xBB\xD0\xB6\xD0\xB8\xD1\x82\xD1\x8C]: "));
                     std::string ans;
                     if (std::getline(std::cin, ans)) {
                         std::string t = Trim(ans);
                         std::string u = ToUpperAscii(t);
                         if (!u.empty() && (u[0] == 'R' || t.find("\xD0\x9A") == 0 || t.find("\xD0\xBA") == 0)) {
-                            ConPrint(TR("\n  -> Relaunching Steam Blitz cleanly...\n\n",
-                                        "\n  -> \xD0\xA7\xD0\xB8\xD1\x81\xD1\x82\xD1\x8B\xD0\xB9 \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA Steam Blitz...\n\n"));
+                            ConPrint(TR("\n  -> Relaunching ", "\n  -> \xD0\xA7\xD0\xB8\xD1\x81\xD1\x82\xD1\x8B\xD0\xB9 \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA ") + relaunchStore +
+                                     TR(" Blitz cleanly...\n\n", " Blitz...\n\n"));
                             ignorePid = pid;
-                            TerminateAndRelaunchSteam(pid, hProc, inv);
+                            if (!TerminateAndRelaunchClient(relaunchStore, pid, hProc, inv,
+                                                            activePlan.allowSwapEffectUpgradeWrite,
+                                                            nullptr, liveExePath)) {
+                                lastExitCode = 1;
+                                break;
+                            }
                             pid = 0;
-                            launchedStore = "STEAM";
+                            isAttachedRun = false;
+                            exeSwapBefore = activePlan.allowSwapEffectUpgradeWrite ? SwapTokenState::Enabled : SwapTokenState::Missing;
+                            exeSwapCaptured = true;
+                            launchedStore = relaunchStore;
+                            pidStoreFilter = relaunchStore;
                             continue;
                         }
                     }
@@ -488,15 +651,12 @@ int main(int argc, char* argv[]) {
         if (hProc && auth.trialActive && !trialGuardAborted) {
             const RdataSlice* rdataPtr = rdata.bytes.empty() ? nullptr : &rdata;
             RunLiveTrialWatchdog(auth, sess, *proof, txtBuf, textRva, iat,
-                                 static_cast<uint32_t>(targetFps), nonInteractive, rdataPtr);
-        }
-
-        if (hProc) {
-            CloseHandle(hProc);
-            hProc = NULL;
+                                 static_cast<uint32_t>(targetFps), nonInteractive, rdataPtr,
+                                 activePlan.allowSwapEffectUpgradeWrite);
         }
 
         if (nonInteractive || (auth.trialActive && !trialGuardAborted)) {
+            if (hProc) { CloseHandle(hProc); hProc = NULL; }
             break;
         }
 
@@ -513,14 +673,49 @@ int main(int argc, char* argv[]) {
         }
 
         ClientInventory latestInv = DiscoverClients();
+        bool hasLiveProc = (hProc != NULL && !trialGuardAborted);
+        bool showToggleF = hasLiveProc && activePlan.showInteractivePipelineToggle;
+        std::atomic<bool> stopPrioGuard{false};
+        struct PrioGuardCtx { HANDLE hp; std::atomic<bool>* stop; } pgCtx{ hProc, &stopPrioGuard };
+        HANDLE hGuardThread = NULL;
+        if (hasLiveProc) {
+            hGuardThread = CreateThread(NULL, 0, [](LPVOID p) -> DWORD {
+                auto* ctx = static_cast<PrioGuardCtx*>(p);
+                while (!ctx->stop->load()) {
+                    if (!ctx->hp || WaitForSingleObject(ctx->hp, 0) != WAIT_TIMEOUT) break;
+                    if (GetPriorityClass(ctx->hp) != HIGH_PRIORITY_CLASS) {
+                        SetPriorityClass(ctx->hp, HIGH_PRIORITY_CLASS);
+                    }
+                    for (int k = 0; k < 10 && !ctx->stop->load(); ++k) Sleep(100);
+                }
+                return 0;
+            }, &pgCtx, 0, NULL);
+        }
+
         bool wantExit = false;
         while (true) {
-            if (otaAvailable) {
-                ConPrint(TR("  Press ENTER to close, U to update, or press a letter (M / S / W) to launch a different client: ",
-                            "  \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 ENTER \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4\xD0\xB0, U \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB1\xD1\x83\xD0\xBA\xD0\xB2\xD1\x83 (M / S / W) \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA\xD0\xB0 \xD0\xB4\xD1\x80\xD1\x83\xD0\xB3\xD0\xBE\xD0\xB3\xD0\xBE \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82\xD0\xB0: "));
+            if (hasLiveProc) {
+                if (otaAvailable && showToggleF) {
+                    ConPrint(TR("  [Priority Guard Active] ENTER = close | U = update | M / S / W = switch client | F = switch DX11 & relaunch: ",
+                                "  [\xD0\x97\xD0\xB0\xD1\x89\xD0\xB8\xD1\x82\xD0\xB0 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBE\xD1\x80\xD0\xB8\xD1\x82\xD0\xB5\xD1\x82\xD0\xB0 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD0\xB0] ENTER = \xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4 | U = \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C | M / S / W = \xD0\xB4\xD1\x80\xD1\x83\xD0\xB3\xD0\xBE\xD0\xB9 \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82 | F = \xD1\x81\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x82\xD1\x8C DX11 \xD0\xB8 \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD1\x8C: "));
+                } else if (showToggleF) {
+                    ConPrint(TR("  [Priority Guard Active] ENTER = close | M / S / W = switch client | F = switch DX11 pipeline & relaunch: ",
+                                "  [\xD0\x97\xD0\xB0\xD1\x89\xD0\xB8\xD1\x82\xD0\xB0 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBE\xD1\x80\xD0\xB8\xD1\x82\xD0\xB5\xD1\x82\xD0\xB0 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD0\xB0] ENTER = \xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4 | M / S / W = \xD0\xB4\xD1\x80\xD1\x83\xD0\xB3\xD0\xBE\xD0\xB9 \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82 | F = \xD1\x81\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x82\xD1\x8C DX11 \xD0\xB8 \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD1\x8C: "));
+                } else if (otaAvailable) {
+                    ConPrint(TR("  [Priority Guard Active] ENTER = close | U = update | M / S / W = launch a different client: ",
+                                "  [\xD0\x97\xD0\xB0\xD1\x89\xD0\xB8\xD1\x82\xD0\xB0 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBE\xD1\x80\xD0\xB8\xD1\x82\xD0\xB5\xD1\x82\xD0\xB0 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD0\xB0] ENTER = \xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4 | U = \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C | M / S / W = \xD0\xB4\xD1\x80\xD1\x83\xD0\xB3\xD0\xBE\xD0\xB9 \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82: "));
+                } else {
+                    ConPrint(TR("  [Priority Guard Active] Press ENTER to close or press a letter (M / S / W) to launch a different client: ",
+                                "  [\xD0\x97\xD0\xB0\xD1\x89\xD0\xB8\xD1\x82\xD0\xB0 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBE\xD1\x80\xD0\xB8\xD1\x82\xD0\xB5\xD1\x82\xD0\xB0 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD0\xB0] \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 ENTER \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4\xD0\xB0 \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB1\xD1\x83\xD0\xBA\xD0\xB2\xD1\x83 (M / S / W) \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB4\xD1\x80\xD1\x83\xD0\xB3\xD0\xBE\xD0\xB3\xD0\xBE \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82\xD0\xB0: "));
+                }
             } else {
-                ConPrint(TR("  Press ENTER to close or press a letter (M / S / W) to launch a different client: ",
-                            "  \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 ENTER \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4\xD0\xB0 \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD0\xB2\xD0\xB5\xD0\xB4\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xB1\xD1\x83\xD0\xBA\xD0\xB2\xD1\x83 (M / S / W) \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA\xD0\xB0 \xD0\xB4\xD1\x80\xD1\x83\xD0\xB3\xD0\xBE\xD0\xB3\xD0\xBE \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82\xD0\xB0: "));
+                if (otaAvailable) {
+                    ConPrint(TR("  Press ENTER to close, U to update, or press a letter (M / S / W) to launch a different client: ",
+                                "  \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 ENTER \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4\xD0\xB0, U \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB1\xD1\x83\xD0\xBA\xD0\xB2\xD1\x83 (M / S / W) \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA\xD0\xB0 \xD0\xB4\xD1\x80\xD1\x83\xD0\xB3\xD0\xBE\xD0\xB3\xD0\xBE \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82\xD0\xB0: "));
+                } else {
+                    ConPrint(TR("  Press ENTER to close or press a letter (M / S / W) to launch a different client: ",
+                                "  \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 ENTER \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4\xD0\xB0 \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD0\xB2\xD0\xB5\xD0\xB4\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xB1\xD1\x83\xD0\xBA\xD0\xB2\xD1\x83 (M / S / W) \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA\xD0\xB0 \xD0\xB4\xD1\x80\xD1\x83\xD0\xB3\xD0\xBE\xD0\xB3\xD0\xBE \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82\xD0\xB0: "));
+                }
             }
             std::string cmd;
             if (!std::getline(std::cin, cmd)) {
@@ -537,6 +732,7 @@ int main(int argc, char* argv[]) {
             bool pickS = (u[0] == 'S' || t.find("\xD0\xAB") == 0 || t.find("\xD1\x8B") == 0);
             bool pickW = (u[0] == 'W' || t.find("\xD0\xA6") == 0 || t.find("\xD1\x86") == 0);
             bool pickU = (u[0] == 'U' || t.find("\xD0\x93") == 0 || t.find("\xD0\xB3") == 0);
+            bool pickF = showToggleF && (u[0] == 'F' || t.find("\xD0\x90") == 0 || t.find("\xD0\xB0") == 0);
             if (pickU && otaAvailable) {
                 if (PerformVerifiedOtaUpdate(otaRel)) {
                     lastExitCode = 0;
@@ -544,6 +740,36 @@ int main(int argc, char* argv[]) {
                     break;
                 }
                 continue;
+            }
+            if (pickF) {
+                std::string curStore = selectedStore;
+                if (curStore.empty()) {
+                    if (is64) curStore = "MSSTORE";
+                    else if (launchedStore.find("STEAM") != std::string::npos) curStore = "STEAM";
+                    else curStore = "WGC";
+                }
+                latestInv = DiscoverClients();
+                if (!CanLaunchStore(curStore, latestInv, liveExePath)) {
+                    SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
+                    ConPrint(TR("  [!] Cannot auto-relaunch this client path; change DisplayPipeline in config.txt and restart Blitz.\n",
+                                "  [!] \xD0\x9D\xD0\xB5 \xD1\x83\xD0\xB4\xD0\xB0\xD0\xBB\xD0\xBE\xD1\x81\xD1\x8C \xD0\xBE\xD0\xBF\xD1\x80\xD0\xB5\xD0\xB4\xD0\xB5\xD0\xBB\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBF\xD1\x83\xD1\x82\xD1\x8C \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA\xD0\xB0; \xD0\xB8\xD0\xB7\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x82\xD0\xB5 DisplayPipeline \xD0\xB2 config.txt \xD0\xB8 \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD0\xB5 Blitz.\n"));
+                    SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+                    continue;
+                }
+                sessionPipelineOverride = (activePlan.effectivePipeline == PipelineMode::OsFlipUpgrade) ? "FLIP" : "OS_UPGRADE";
+                SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
+                ConPrint(TR("\n  -> Switching DX11 Display Pipeline to: ", "\n  -> \xD0\x9F\xD0\xB5\xD1\x80\xD0\xB5\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xB2\xD0\xBE\xD0\xB4\xD0\xB0 DX11 \xD0\xBD\xD0\xB0: ") +
+                         (sessionPipelineOverride == "OS_UPGRADE"
+                             ? TR("AMD Win11 OS Flip Upgrade\n", "AMD Win11 OS Flip Upgrade\n")
+                             : TR("DirectX 11 Flip Model (rWin10)\n", "DirectX 11 Flip Model (rWin10)\n")));
+                ConPrint(TR("     Tip: In AMD Adrenalin, keep Radeon Chill, FRTC, AFMF, and Enhanced Sync OFF for cleanest pacing.\n\n",
+                            "     \xD0\xA1\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x82: \xD0\x92 AMD Adrenalin \xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB8\xD1\x82\xD0\xB5 Radeon Chill, FRTC, AFMF \xD0\xB8 Enhanced Sync \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB8\xD0\xB4\xD0\xB5\xD0\xB0\xD0\xBB\xD1\x8C\xD0\xBD\xD0\xBE\xD0\xB9 \xD0\xBF\xD0\xBB\xD0\xB0\xD0\xB2\xD0\xBD\xD0\xBE\xD1\x81\xD1\x82\xD0\xB8.\n\n"));
+                SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+                nextSelectedStore = curStore;
+                forceRelaunchSelected = true;
+                relaunchOldPid = pid;
+                relaunchFallbackExe = liveExePath;
+                break;
             }
             if (pickM) {
                 if (latestInv.hasMs) { nextSelectedStore = "MSSTORE"; ConPrint("\n"); break; }
@@ -570,9 +796,24 @@ int main(int argc, char* argv[]) {
                 continue;
             }
             SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-            ConPrint(TR("  [!] Invalid selection. Press ENTER to close or choose M, S, or W.\n",
-                        "  [!] \xD0\x9D\xD0\xB5\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xB2\xD1\x8B\xD0\xB1\xD0\xBE\xD1\x80. \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 ENTER \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD1\x8B\xD0\xB1\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD0\xB5 M, S \xD0\xB8\xD0\xBB\xD0\xB8 W.\n"));
+            if (showToggleF) {
+                ConPrint(TR("  [!] Invalid selection. Press ENTER, M / S / W, or F.\n",
+                            "  [!] \xD0\x9D\xD0\xB5\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xB2\xD1\x8B\xD0\xB1\xD0\xBE\xD1\x80. \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 ENTER, M / S / W \xD0\xB8\xD0\xBB\xD0\xB8 F.\n"));
+            } else {
+                ConPrint(TR("  [!] Invalid selection. Press ENTER to close or choose M, S, or W.\n",
+                            "  [!] \xD0\x9D\xD0\xB5\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xB2\xD1\x8B\xD0\xB1\xD0\xBE\xD1\x80. \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 ENTER \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD1\x8B\xD0\xB1\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD0\xB5 M, S \xD0\xB8\xD0\xBB\xD0\xB8 W.\n"));
+            }
             SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+        }
+
+        stopPrioGuard.store(true);
+        if (hGuardThread) {
+            WaitForSingleObject(hGuardThread, 1500);
+            CloseHandle(hGuardThread);
+        }
+        if (hProc) {
+            CloseHandle(hProc);
+            hProc = NULL;
         }
         if (wantExit) break;
     }
