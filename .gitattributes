@@ -1,0 +1,5 @@
+# Lock line endings for packaged/embedded text assets so local and CI builds are 100% bit-for-bit identical
+resources/cr1m.manifest text eol=crlf
+resources/cr1m.rc text eol=crlf
+resources/README.txt text eol=crlf
+config.txt text eol=crlf

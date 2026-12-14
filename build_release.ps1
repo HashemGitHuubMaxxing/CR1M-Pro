@@ -16,7 +16,11 @@ if ($ApiHost -notmatch '^[a-zA-Z0-9.-]+$') {
 }
 
 $root = $PSScriptRoot
-if (-not $OutDir) { $OutDir = Join-Path $root "dist" }
+if (-not $OutDir) {
+    $OutDir = Join-Path $root "dist"
+} elseif (-not [System.IO.Path]::IsPathRooted($OutDir)) {
+    $OutDir = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $OutDir))
+}
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 function Invoke-Checked {
@@ -223,7 +227,13 @@ $sumsContent = "$exeHash  CR1M Pro.exe`n$zipHash  CR1M Pro.zip`n"
 [System.IO.File]::WriteAllText($outSums, $sumsContent, (New-Object System.Text.UTF8Encoding($false)))
 
 if (-not $SkipVerification) {
-    & (Join-Path $root "scripts\verify_plain_pe.ps1") -ExePath $outExe -ZipPath $outZip -ExpectedApiHost $ApiHost
+    $verifyArgs = @{
+        ExePath         = $outExe
+        ZipPath         = $outZip
+        ExpectedApiHost = $ApiHost
+    }
+    if ($Toolchain -eq "msvc") { $verifyArgs["AllowMsvcCrt"] = $true }
+    & (Join-Path $root "scripts\verify_plain_pe.ps1") @verifyArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Plain PE verification failed!"
     }

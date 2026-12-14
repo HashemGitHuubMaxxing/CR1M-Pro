@@ -3,7 +3,8 @@ param(
     [string]$ExePath,
     [string]$ZipPath = "",
     [string]$ExpectedApiHost = "cr1m.net",
-    [string]$ExpectedVersion = "2.6.0.0"
+    [string]$ExpectedVersion = "2.6.0.0",
+    [switch]$AllowMsvcCrt
 )
 
 $ErrorActionPreference = "Stop"
@@ -123,7 +124,11 @@ for ($i = 0; $i -lt $numSec; $i++) {
 Write-Output "--- STATIC IAT ANTI-DEBUG CHECK ---"
 $impRva = [BitConverter]::ToUInt32($b, $peOff + 24 + 112 + 1 * 8)
 $impOff = RvaToOff $b $secOff $numSec $impRva
-$forbiddenApis = @("IsDebuggerPresent", "CheckRemoteDebuggerPresent", "NtQueryInformationProcess", "OutputDebugString")
+$forbiddenApis = if ($AllowMsvcCrt) {
+    @("CheckRemoteDebuggerPresent", "NtQueryInformationProcess", "OutputDebugString")
+} else {
+    @("IsDebuggerPresent", "CheckRemoteDebuggerPresent", "NtQueryInformationProcess", "OutputDebugString")
+}
 while ($impOff -gt 0 -and ($impOff + 20) -le $b.Length) {
     $oft = [BitConverter]::ToUInt32($b, $impOff)
     $nameRva = [BitConverter]::ToUInt32($b, $impOff + 12)
