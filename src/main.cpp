@@ -309,13 +309,13 @@ int main(int argc, char* argv[]) {
                 if (pid != 0) {
                     baseAddr = GetWotbModuleBase(pid);
                     if (baseAddr != 0) {
-                        hProc = runtime::DynOpenProcess(
+                        hProc = OpenProcess(
                             PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
                             PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION | PROCESS_DUP_HANDLE |
                             PROCESS_SUSPEND_RESUME | SYNCHRONIZE,
                             FALSE, pid);
                         if (!hProc) {
-                            hProc = runtime::DynOpenProcess(
+                            hProc = OpenProcess(
                                 PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
                                 PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION | PROCESS_DUP_HANDLE |
                                 SYNCHRONIZE,
@@ -432,7 +432,7 @@ int main(int argc, char* argv[]) {
             {
                 wchar_t curExePath[MAX_PATH * 2]{};
                 DWORD curExeLen = static_cast<DWORD>(sizeof(curExePath) / sizeof(curExePath[0]));
-                if (runtime::DynQueryFullProcessImageNameW(hProc, 0, curExePath, &curExeLen) && curExeLen > 0) {
+                if (QueryFullProcessImageNameW(hProc, 0, curExePath, &curExeLen) && curExeLen > 0) {
                     liveExePath = curExePath;
                 }
             }
@@ -450,8 +450,8 @@ int main(int argc, char* argv[]) {
 
             txtBuf.assign(textSz, 0);
             SIZE_T br = 0;
-            if (!runtime::DynReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(baseAddr + textRva),
-                                               txtBuf.data(), textSz, &br) ||
+            if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(baseAddr + textRva),
+                                   txtBuf.data(), textSz, &br) ||
                 br < textSz / 2) {
                 CloseHandle(hProc);
                 hProc = NULL;
@@ -463,8 +463,8 @@ int main(int argc, char* argv[]) {
                 rdata.rva = rdataRva;
                 rdata.bytes.assign(rdataSz, 0);
                 SIZE_T rbr = 0;
-                if (!runtime::DynReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(baseAddr + rdataRva),
-                                                   rdata.bytes.data(), rdataSz, &rbr) ||
+                if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(baseAddr + rdataRva),
+                                       rdata.bytes.data(), rdataSz, &rbr) ||
                     rbr < rdataSz / 2) {
                     rdata = RdataSlice{};
                 }

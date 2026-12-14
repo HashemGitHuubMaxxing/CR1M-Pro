@@ -19,37 +19,22 @@ struct ModSessionState;
 struct Kernel32Iat;
 
 inline constexpr uint64_t TRIAL_BUDGET_SECONDS = 15ULL * 60ULL;
-inline constexpr uint32_t TRIAL_BLOB_HDR_MAGIC = 0x31445443u; // "CTD1"
-inline constexpr uint32_t TRIAL_PAYLOAD_MAGIC  = 0x44545243u; // "CRTD"
 
-#pragma pack(push, 1)
-struct TrialPayload {
-    uint32_t magic;
-    uint32_t version;
-    uint64_t usedSeconds;
-    uint64_t firstWallSec;
-    uint64_t maxWallSec;
-    uint64_t lastUpSec;
-    uint32_t flags; // bit 0 = expired / tampered
-    uint32_t reserved;
+struct ServerTrialStatus {
+    bool     networkOk = false;
+    DWORD    httpCode = 0;
+    uint64_t usedSeconds = 0;
+    uint64_t remainingSeconds = 0;
+    uint64_t serverUtc = 0;
+    bool     expired = false;
 };
-struct TrialDiskBlob {
-    uint32_t hdrMagic;
-    uint8_t  nonce[8];
-    uint8_t  cipher[sizeof(TrialPayload)];
-    uint8_t  mac[16];
-};
-#pragma pack(pop)
 
-uint64_t GetUnixUtcSeconds();
-uint64_t QueryNetUtcSeconds();
-uint64_t ReadNetWallLatest();
-void     UpdateNetWallLatest(uint64_t utcSec);
-void     StartAsyncNetUtcCheck(HANDLE& hThread);
-void     FinishAsyncNetUtcCheck(HANDLE& hThread, DWORD waitMs = 1200);
-
-void         SaveTrialAnchors(const std::string& trialKeyId, const TrialPayload& pl);
-TrialPayload LoadAndReconcileTrial(const HwidBundle& hb, bool& outClockTampered, bool& outSpoofBlocked);
+uint64_t          GetUnixUtcSeconds();
+ServerTrialStatus QueryServerTrialStart(const HwidBundle& hb);
+bool              SyncServerTrialUsage(const HwidBundle& hb, uint64_t usedSeconds,
+                                       DWORD connectMs = 2500, DWORD rwMs = 3000);
+uint64_t          LoadLocalTrialUsedSeconds(const std::string& trialKeyId);
+void              SaveLocalTrialUsedSeconds(const std::string& trialKeyId, uint64_t usedSeconds);
 
 std::optional<AuthProof> ActivateTrialTokenFromPub();
 

@@ -1,0 +1,123 @@
+name: Verify Reproducible Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: "Compiler toolchain to verify"
+        required: true
+        default: "llvm-mingw"
+        type: choice
+        options:
+          - llvm-mingw
+          - msvc
+          - both
+
+permissions:
+  contents: read
+
+jobs:
+  verify-llvm-mingw:
+    if: github.event_name == 'push' || inputs.toolchain == 'llvm-mingw' || inputs.toolchain == 'both'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+
+      - name: Download & verify pinned LLVM-MinGW (20261117 UCRT x86_64)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-x86_64.zip"
+          $expected = "4d002e330a0f703625aa5ccbc37e96f8f824413e163bfc7336774aabd2c3a412"
+          $zip = Join-Path $env:RUNNER_TEMP "llvm-mingw.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "LLVM-MinGW SHA-256 mismatch! Expected=$expected Actual=$actual"
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP -Force
+          Remove-Item -LiteralPath $zip -Force
+
+      - name: Build plain release twice & verify bit-for-bit reproducibility
+        shell: pwsh
+        run: |
+          $cc = Join-Path $env:RUNNER_TEMP "llvm-mingw-20261117-ucrt-x86_64\bin\clang++.exe"
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1 `
+            -Toolchain llvm-mingw -Compiler $cc -ApiHost cr1m.net -BuildChannel 1 -OutDir .\dist_a
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Start-Sleep -Seconds 2
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1 `
+            -Toolchain llvm-mingw -Compiler $cc -ApiHost cr1m.net -BuildChannel 1 -OutDir .\dist_b -SkipVerification
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $hAe = (Get-FileHash ".\dist_a\CR1M Pro.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hBe = (Get-FileHash ".\dist_b\CR1M Pro.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hAz = (Get-FileHash ".\dist_a\CR1M Pro.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hBz = (Get-FileHash ".\dist_b\CR1M Pro.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hAe -ne $hBe -or $hAz -ne $hBz) {
+            throw "Reproducibility check failed! EXE=($hAe vs $hBe) ZIP=($hAz vs $hBz)"
+          }
+
+          $exeBytes = (Get-Item ".\dist_a\CR1M Pro.exe").Length
+          $zipBytes = (Get-Item ".\dist_a\CR1M Pro.zip").Length
+          $sha = $env:GITHUB_SHA
+
+          @(
+            "## Verified Reproducible Build (`llvm-mingw-20261117-ucrt-x86_64`)"
+            ""
+            "- **Commit:** ``$sha``"
+            "- **Ref:** ``$($env:GITHUB_REF_NAME)``"
+            "- **Bit-for-bit double build:** PASS"
+            "- **Binaries hosted on GitHub:** None (deleted at end of job; download exclusively from https://cr1m.net)"
+            ""
+            "| File | Bytes | SHA-256 |"
+            "| :--- | ---: | :--- |"
+            "| ``CR1M Pro.exe`` | $exeBytes | ``$hAe`` |"
+            "| ``CR1M Pro.zip`` | $zipBytes | ``$hAz`` |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+          Write-Host "=== OFFICIAL VERIFIED SHA256SUMS ==="
+          Get-Content ".\dist_a\SHA256SUMS.txt"
+
+          # Delete temporary binaries (never upload or distribute executables on GitHub)
+          Remove-Item -Recurse -Force .\dist_a, .\dist_b
+
+  verify-msvc:
+    if: github.event_name == 'workflow_dispatch' && (inputs.toolchain == 'msvc' || inputs.toolchain == 'both')
+    runs-on: windows-latest
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build plain release with MSVC & verify PE hygiene
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1 `
+            -Toolchain msvc -ApiHost cr1m.net -BuildChannel 1 -OutDir .\dist_msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $hE = (Get-FileHash ".\dist_msvc\CR1M Pro.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hZ = (Get-FileHash ".\dist_msvc\CR1M Pro.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeBytes = (Get-Item ".\dist_msvc\CR1M Pro.exe").Length
+          $zipBytes = (Get-Item ".\dist_msvc\CR1M Pro.zip").Length
+
+          @(
+            "## Verified MSVC Build (A/B Comparison)"
+            ""
+            "| File | Bytes | SHA-256 |"
+            "| :--- | ---: | :--- |"
+            "| ``CR1M Pro.exe`` | $exeBytes | ``$hE`` |"
+            "| ``CR1M Pro.zip`` | $zipBytes | ``$hZ`` |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+          Get-Content ".\dist_msvc\SHA256SUMS.txt"
+          Remove-Item -Recurse -Force .\dist_msvc

@@ -216,26 +216,6 @@ bool ReadFileBytes(const std::string& path, std::vector<uint8_t>& out, bool& exi
     return total == static_cast<size_t>(sz.QuadPart);
 }
 
-void WriteFileBytesHidden(const std::string& dir, const std::string& path, const void* data, size_t len) {
-    std::wstring wDir = Utf8ToWide(dir);
-    std::wstring wPath = Utf8ToWide(path);
-    CreateDirW(wDir);
-    SetFileAttributesW(wPath.c_str(), FILE_ATTRIBUTE_NORMAL);
-    HANDLE h = CreateFileW(wPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h != INVALID_HANDLE_VALUE) {
-        size_t total = 0;
-        const BYTE* p = static_cast<const BYTE*>(data);
-        while (total < len) {
-            DWORD wr = 0;
-            DWORD want = static_cast<DWORD>(std::min<size_t>(len - total, 1024 * 1024));
-            if (!WriteFile(h, p + total, want, &wr, NULL) || wr == 0) break;
-            total += wr;
-        }
-        CloseHandle(h);
-        SetFileAttributesW(wPath.c_str(), FILE_ATTRIBUTE_HIDDEN);
-    }
-}
-
 bool SaveLicenseKeyAtomic(const std::string& licDir, const std::string& licPath, const std::string& content) {
     CreateDirW(Utf8ToWide(licDir));
     std::string tmpPath = licPath + ".tmp";
@@ -283,45 +263,12 @@ std::string CleanKeyPaste(const std::string& raw) {
 
 std::string GetAppDataBaseDir() {
     std::string appData = GetEnvVarUtf8("APPDATA");
-    return appData + "\\CR1M_Pro_Mod";
-}
-
-std::string GetLocalAppDataDirA() {
-    std::string la = GetEnvVarUtf8("LOCALAPPDATA");
-    return !la.empty() ? la : GetAppDataBaseDir();
-}
-
-std::string GetProgramDataBaseDir() {
-    std::string pd = GetEnvVarUtf8("ProgramData");
-    return !pd.empty() ? (pd + "\\CR1M_PublicData") : std::string("");
-}
-
-std::string GetPublicDocsDirA() {
-    std::string pub = GetEnvVarUtf8("PUBLIC");
-    return !pub.empty() ? (pub + "\\Documents") : std::string("");
-}
-
-void ShredAndDeleteFileW(const std::wstring& path) {
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return;
-    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return;
-    uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-    if (sz > 0 && sz <= 16ULL * 1024ULL * 1024ULL) {
-        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (h != INVALID_HANDLE_VALUE) {
-            uint8_t zeros[4096]{};
-            uint64_t rem = sz;
-            while (rem > 0) {
-                DWORD chunk = static_cast<DWORD>(rem > sizeof(zeros) ? sizeof(zeros) : rem);
-                DWORD wr = 0;
-                if (!WriteFile(h, zeros, chunk, &wr, NULL) || wr == 0) break;
-                rem -= wr;
-            }
-            FlushFileBuffers(h);
-            CloseHandle(h);
-        }
+    if (appData.empty()) {
+        std::string profile = GetEnvVarUtf8("USERPROFILE");
+        if (!profile.empty()) appData = profile + "\\AppData\\Roaming";
     }
-    DeleteFileW(path.c_str());
+    if (appData.empty()) return "CR1M_Pro_Mod";
+    return appData + "\\CR1M_Pro_Mod";
 }
 
 void PurgeLegacyDebugLogs() {
@@ -330,8 +277,8 @@ void PurgeLegacyDebugLogs() {
     std::string logsDir = base + "\\logs";
     std::string logFile = logsDir + "\\cr1m_debug.log";
     std::string oldFile = logFile + ".old";
-    ShredAndDeleteFileW(Utf8ToWide(logFile));
-    ShredAndDeleteFileW(Utf8ToWide(oldFile));
+    DeleteFileW(Utf8ToWide(logFile).c_str());
+    DeleteFileW(Utf8ToWide(oldFile).c_str());
     RemoveDirectoryW(Utf8ToWide(logsDir).c_str());
 }
 
@@ -545,6 +492,27 @@ bool JsonExtractBoolField(const std::string& json, const std::string& key, bool&
         return true;
     }
     return false;
+}
+
+bool JsonExtractUint64Field(const std::string& json, const std::string& key, uint64_t& outVal) {
+    outVal = 0;
+    size_t pos = 0;
+    if (!JsonFindValueStart(json, key, pos)) return false;
+    if (pos >= json.size() || json[pos] < '0' || json[pos] > '9') return false;
+    uint64_t v = 0;
+    size_t i = pos;
+    while (i < json.size() && json[i] >= '0' && json[i] <= '9') {
+        uint64_t d = static_cast<uint64_t>(json[i] - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return false;
+        v = v * 10ULL + d;
+        ++i;
+    }
+    if (i < json.size()) {
+        char c = json[i];
+        if (c != ',' && c != '}' && c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
+    }
+    outVal = v;
+    return true;
 }
 
 } // namespace cr1m

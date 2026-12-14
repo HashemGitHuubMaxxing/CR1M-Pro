@@ -12,7 +12,7 @@
 
 namespace cr1m {
 
-inline constexpr const char* kModVersion = "2.5.0";
+inline constexpr const char* kModVersion = "2.6.0";
 
 struct PatElem {
     int16_t b;
@@ -104,9 +104,16 @@ public:
     ScopedProcessFreeze(const ScopedProcessFreeze&) = delete;
     ScopedProcessFreeze& operator=(const ScopedProcessFreeze&) = delete;
 
+    [[nodiscard]] bool isFrozen() const noexcept { return frozen_; }
+
 private:
+    bool suspendTarget(DWORD pid);
+    void resumeTarget();
+
     HANDLE hProc_ = NULL;
     bool frozen_ = false;
+    bool usedNtSuspend_ = false;
+    std::vector<HANDLE> suspendedThreads_;
 };
 
 uintptr_t             GetWotbModuleBase(DWORD pid);

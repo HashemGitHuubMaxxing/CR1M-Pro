@@ -10,6 +10,7 @@
 #include "cr1m/win_runtime.hpp"
 #include <mmsystem.h>
 #include <algorithm>
+#include <atomic>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -24,11 +25,40 @@ ModSessionState* gWatchSess  = nullptr;
 AuthSession*     gWatchAuth  = nullptr;
 AuthProof*       gWatchProof = nullptr;
 volatile bool    gWatchActive = false;
+volatile bool    gPendingRevertOnClose = false;
 uint64_t         gWatchStartMs = 0;
 LARGE_INTEGER    gWatchStartQpc{};
 uint64_t         gWatchQpcFreq = 1;
 uint64_t         gWatchStartWall = 0;
-uint64_t         gWatchStartNet = 0;
+std::atomic<bool> gBgSyncInFlight{ false };
+
+struct BgTrialSyncPayload {
+    HwidBundle hb;
+    uint64_t   usedSeconds = 0;
+};
+
+DWORD WINAPI BgTrialSyncThreadProc(LPVOID param) {
+    auto* payload = static_cast<BgTrialSyncPayload*>(param);
+    if (payload) {
+        SyncServerTrialUsage(payload->hb, payload->usedSeconds, 2000, 2500);
+        delete payload;
+    }
+    gBgSyncInFlight.store(false);
+    return 0;
+}
+
+void TriggerAsyncTrialSync(const HwidBundle& hb, uint64_t usedSeconds) {
+    bool expected = false;
+    if (!gBgSyncInFlight.compare_exchange_strong(expected, true)) return;
+    auto* payload = new BgTrialSyncPayload{ hb, usedSeconds };
+    HANDLE ht = CreateThread(NULL, 0, BgTrialSyncThreadProc, payload, 0, NULL);
+    if (ht) {
+        CloseHandle(ht);
+    } else {
+        delete payload;
+        gBgSyncInFlight.store(false);
+    }
+}
 
 } // namespace
 
@@ -52,23 +82,21 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
                 : 0ULL;
             uint64_t curWall = GetUnixUtcSeconds();
             uint64_t wallElapsed = (gWatchStartWall > 0 && curWall >= gWatchStartWall) ? (curWall - gWatchStartWall) : 0ULL;
-            uint64_t latestNet = ReadNetWallLatest();
-            uint64_t netElapsed = (gWatchStartNet > 0 && latestNet >= gWatchStartNet) ? (latestNet - gWatchStartNet) : 0ULL;
-            uint64_t elapsed = std::max<uint64_t>(std::max<uint64_t>(tickElapsed, qpcElapsed),
-                                                  std::max<uint64_t>(wallElapsed, netElapsed));
+            uint64_t elapsed = std::max<uint64_t>(std::max<uint64_t>(tickElapsed, qpcElapsed), wallElapsed);
+            uint64_t finalUsed = std::min<uint64_t>(TRIAL_BUDGET_SECONDS, gWatchAuth->trialUsedSec + elapsed);
 
-            TrialPayload tp{};
-            tp.magic        = TRIAL_PAYLOAD_MAGIC;
-            tp.version      = 1;
-            tp.usedSeconds  = std::min<uint64_t>(TRIAL_BUDGET_SECONDS, gWatchAuth->trialUsedSec + elapsed);
-            tp.firstWallSec = gWatchAuth->firstWallSec;
-            tp.maxWallSec   = std::max(gWatchAuth->maxWallSec, std::max(curWall, latestNet));
-            tp.lastUpSec    = GetTickCount64() / 1000ULL;
-            tp.flags        = (tp.usedSeconds >= TRIAL_BUDGET_SECONDS) ? 1u : 0u;
-            SaveTrialAnchors(gWatchAuth->trialKeyId, tp);
+            // Revert game patches & save local state FIRST (<35ms) before network sync so
+            // Windows' 5-second CTRL_CLOSE_EVENT timeout can never interrupt clean rollback.
             if (gWatchProof) gWatchProof->revoke();
             RevertModEffects(*gWatchSess);
+            SaveLocalTrialUsedSeconds(gWatchAuth->trialKeyId, finalUsed);
+            SyncServerTrialUsage(gWatchAuth->hb, finalUsed, 1000, 1200);
             gWatchActive = false;
+            gPendingRevertOnClose = false;
+        } else if (gPendingRevertOnClose && gWatchSess) {
+            if (gWatchProof) gWatchProof->revoke();
+            RevertModEffects(*gWatchSess);
+            gPendingRevertOnClose = false;
         }
         if (gCtrlCsInit) LeaveCriticalSection(&gCtrlCs);
         timeEndPeriod(1);
@@ -92,8 +120,6 @@ void RunLiveTrialWatchdog(AuthSession& auth,
     LARGE_INTEGER watchStartQpc{};
     QueryPerformanceCounter(&watchStartQpc);
     uint64_t watchStartWall = GetUnixUtcSeconds();
-    uint64_t watchStartNet = ReadNetWallLatest();
-    if (watchStartNet > watchStartWall) watchStartWall = watchStartNet;
 
     EnterCriticalSection(&gCtrlCs);
     gWatchSess      = &sess;
@@ -103,16 +129,13 @@ void RunLiveTrialWatchdog(AuthSession& auth,
     gWatchStartQpc  = watchStartQpc;
     gWatchQpcFreq   = qpcFreq;
     gWatchStartWall = watchStartWall;
-    gWatchStartNet  = watchStartNet;
     gWatchActive    = true;
     LeaveCriticalSection(&gCtrlCs);
 
-    uint64_t maxWallObs = std::max(auth.maxWallSec, watchStartWall);
-    uint64_t lastSaveElapsed = 0;
+    uint64_t lastLocalSaveElapsed = 0;
+    uint64_t nextServerSyncElapsed = 60ULL;
     uint64_t lastLeaseElapsed = 0;
     uint64_t lastShownRem = UINT64_MAX;
-    uint64_t netCheckTickCounter = 0;
-    HANDLE hNetThread = NULL;
     bool expiredOrTampered = false;
     bool activateNow = false;
     std::string typedKeyBuf;
@@ -137,27 +160,11 @@ void RunLiveTrialWatchdog(AuthSession& auth,
             ? (static_cast<uint64_t>(nowQpc.QuadPart - watchStartQpc.QuadPart) / qpcFreq)
             : 0ULL;
 
+        // Monotonic hardware timers (GetTickCount64 + QPC) cannot be rolled back via system clock.
+        // Local wall elapsed catches sleep/hibernation without false-positives on NTP clock steps.
         uint64_t curWall = GetUnixUtcSeconds();
-        if (curWall + 15 < maxWallObs) {
-            expiredOrTampered = true;
-            break;
-        }
-        if (curWall > maxWallObs) maxWallObs = curWall;
         uint64_t wallElapsed = (curWall >= watchStartWall) ? (curWall - watchStartWall) : 0ULL;
-
-        if (++netCheckTickCounter % 480 == 0) {
-            StartAsyncNetUtcCheck(hNetThread);
-        }
-        uint64_t latestNet = ReadNetWallLatest();
-        if (latestNet > maxWallObs) maxWallObs = latestNet;
-        if (latestNet > 0 && curWall + 60 < latestNet) {
-            expiredOrTampered = true;
-            break;
-        }
-        uint64_t netElapsed = (watchStartNet > 0 && latestNet >= watchStartNet) ? (latestNet - watchStartNet) : 0ULL;
-
-        uint64_t elapsed = std::max<uint64_t>(std::max<uint64_t>(tickElapsed, qpcElapsed),
-                                              std::max<uint64_t>(wallElapsed, netElapsed));
+        uint64_t elapsed = std::max<uint64_t>(std::max<uint64_t>(tickElapsed, qpcElapsed), wallElapsed);
         uint64_t usedNow = auth.trialUsedSec + elapsed;
 
         if (usedNow >= TRIAL_BUDGET_SECONDS) {
@@ -174,20 +181,16 @@ void RunLiveTrialWatchdog(AuthSession& auth,
             uint64_t leaseSec = std::min<uint64_t>(12ULL, rem + 1ULL);
             uint64_t leaseQpc = static_cast<uint64_t>(leaseQn.QuadPart) + leaseSec * static_cast<uint64_t>(leaseQf.QuadPart);
             SIZE_T bw = 0;
-            runtime::DynWriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &leaseQpc, 8, &bw);
+            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &leaseQpc, 8, &bw);
         }
 
-        if (elapsed >= lastSaveElapsed + 5ULL) {
-            lastSaveElapsed = elapsed;
-            TrialPayload tp{};
-            tp.magic        = TRIAL_PAYLOAD_MAGIC;
-            tp.version      = 1;
-            tp.usedSeconds  = usedNow;
-            tp.firstWallSec = auth.firstWallSec;
-            tp.maxWallSec   = maxWallObs;
-            tp.lastUpSec    = GetTickCount64() / 1000ULL;
-            tp.flags        = 0;
-            SaveTrialAnchors(auth.trialKeyId, tp);
+        if (elapsed >= lastLocalSaveElapsed + 15ULL) {
+            lastLocalSaveElapsed = elapsed;
+            SaveLocalTrialUsedSeconds(auth.trialKeyId, usedNow);
+        }
+        if (elapsed >= nextServerSyncElapsed) {
+            nextServerSyncElapsed = elapsed + 120ULL;
+            TriggerAsyncTrialSync(auth.hb, usedNow);
         }
 
         if (rem != lastShownRem && typedKeyBuf.empty()) {
@@ -304,7 +307,6 @@ void RunLiveTrialWatchdog(AuthSession& auth,
         Sleep(250);
     }
 
-    FinishAsyncNetUtcCheck(hNetThread);
     SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
 
     EnterCriticalSection(&gCtrlCs);
@@ -316,35 +318,30 @@ void RunLiveTrialWatchdog(AuthSession& auth,
         : 0ULL;
     uint64_t finalWallNow = GetUnixUtcSeconds();
     uint64_t finalWallElapsed = (finalWallNow >= watchStartWall) ? (finalWallNow - watchStartWall) : 0ULL;
-    uint64_t finalLatestNet = ReadNetWallLatest();
-    if (finalLatestNet > maxWallObs) maxWallObs = finalLatestNet;
-    uint64_t finalNetElapsed = (watchStartNet > 0 && finalLatestNet >= watchStartNet) ? (finalLatestNet - watchStartNet) : 0ULL;
-    uint64_t finalElapsed = std::max<uint64_t>(std::max<uint64_t>(finalTickElapsed, finalQpcElapsed),
-                                               std::max<uint64_t>(finalWallElapsed, finalNetElapsed));
+    uint64_t finalElapsed = std::max<uint64_t>(std::max<uint64_t>(finalTickElapsed, finalQpcElapsed), finalWallElapsed);
     uint64_t finalUsed = expiredOrTampered
         ? TRIAL_BUDGET_SECONDS
         : std::min<uint64_t>(TRIAL_BUDGET_SECONDS, auth.trialUsedSec + finalElapsed);
 
-    TrialPayload tp{};
-    tp.magic        = TRIAL_PAYLOAD_MAGIC;
-    tp.version      = 1;
-    tp.usedSeconds  = finalUsed;
-    tp.firstWallSec = auth.firstWallSec;
-    tp.maxWallSec   = std::max(maxWallObs, finalWallNow);
-    tp.lastUpSec    = GetTickCount64() / 1000ULL;
-    tp.flags        = (expiredOrTampered || finalUsed >= TRIAL_BUDGET_SECONDS) ? 1u : 0u;
-    SaveTrialAnchors(auth.trialKeyId, tp);
-
     if (expiredOrTampered) {
         proof.revoke();
         gWatchActive = false;
+        gPendingRevertOnClose = false;
         RevertModEffects(sess);
+        gWatchSess  = nullptr;
+        gWatchAuth  = nullptr;
+        gWatchProof = nullptr;
     } else {
         gWatchActive = false;
+        gPendingRevertOnClose = (activateNow && !nonInteractive);
+        if (!gPendingRevertOnClose) {
+            gWatchSess  = nullptr;
+            gWatchAuth  = nullptr;
+            gWatchProof = nullptr;
+        }
     }
-    gWatchSess  = nullptr;
-    gWatchAuth  = nullptr;
-    gWatchProof = nullptr;
+    SaveLocalTrialUsedSeconds(auth.trialKeyId, finalUsed);
+    SyncServerTrialUsage(auth.hb, finalUsed, 2000, 2500);
     LeaveCriticalSection(&gCtrlCs);
 
     if (activateNow || expiredOrTampered) {
@@ -397,6 +394,12 @@ void RunLiveTrialWatchdog(AuthSession& auth,
                 std::optional<AuthProof> newProof;
                 ActivateStatus st = ActivateLicenseKeyOnline(auth.hb, normKey, licDir, licPath, activeKey, newProof);
                 if (st == ActivateStatus::Ok && newProof) {
+                    EnterCriticalSection(&gCtrlCs);
+                    gPendingRevertOnClose = false;
+                    gWatchSess  = nullptr;
+                    gWatchAuth  = nullptr;
+                    gWatchProof = nullptr;
+                    LeaveCriticalSection(&gCtrlCs);
                     proof = std::move(*newProof);
                     auth.trialActive = false;
                     auth.licensed = true;
@@ -411,8 +414,7 @@ void RunLiveTrialWatchdog(AuthSession& auth,
                             if (sess.caveBase) {
                                 uint64_t zeroLease = 0ULL;
                                 SIZE_T bw = 0;
-                                runtime::DynWriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &zeroLease, 8, &bw);
-                                FlushInstructionCache(sess.hProc, reinterpret_cast<LPCVOID>(sess.caveBase), 0x80);
+                                WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &zeroLease, 8, &bw);
                             }
                             ConPrint(TR("  [OK] Upgraded live to Unlimited License (zero frame interruption).\n",
                                         "  [OK] \xD0\x91\xD0\xB5\xD0\xB7\xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82\xD0\xBD\xD0\xB0\xD1\x8F \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBD\xD0\xB0 \xD0\xBB\xD0\xB5\xD1\x82\xD1\x83 (\xD0\xB1\xD0\xB5\xD0\xB7 \xD1\x80\xD0\xB0\xD0\xB7\xD1\x80\xD1\x8B\xD0\xB2\xD0\xB0 \xD0\xBA\xD0\xB0\xD0\xB4\xD1\x80\xD0\xBE\xD0\xB2).\n"));
@@ -439,9 +441,15 @@ void RunLiveTrialWatchdog(AuthSession& auth,
                 }
                 PrintActivationError(st);
             }
+            EnterCriticalSection(&gCtrlCs);
+            gPendingRevertOnClose = false;
+            gWatchSess  = nullptr;
+            gWatchAuth  = nullptr;
+            gWatchProof = nullptr;
             if (!unlocked && !expiredOrTampered) {
                 RevertModEffects(sess);
             }
+            LeaveCriticalSection(&gCtrlCs);
         }
     }
 }

@@ -6,9 +6,12 @@
 #include "cr1m/auth.hpp"
 #include "cr1m/i18n.hpp"
 #include "cr1m/util.hpp"
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
 #include <cpuid.h>
+#endif
 #include <dxgi1_6.h>
-#include <winioctl.h>
 #include <cctype>
 #include <cstring>
 #include <iomanip>
@@ -20,28 +23,21 @@ namespace cr1m {
 
 namespace {
 
-#pragma pack(push, 1)
-struct HwBaselinePayload {
-    uint32_t magic;
-    uint32_t version;
-    BYTE     cpuSha[32];
-    BYTE     gpuSha[32];
-    BYTE     boardSha[32];
-    BYTE     diskSha[32];
-    BYTE     v1Sha[32];
-    uint8_t  hasDisk;
-    uint8_t  reserved[7];
-};
-struct HwBaselineDiskBlob {
-    uint32_t hdrMagic;
-    BYTE     nonce[8];
-    uint8_t  cipher[sizeof(HwBaselinePayload)];
-    BYTE     mac[16];
-};
-#pragma pack(pop)
-
-constexpr uint32_t HW_BASE_MAGIC     = 0x42574843u; // "CHWB"
-constexpr uint32_t HW_BASE_HDR_MAGIC = 0x31424843u; // "CHB1"
+void QueryCpuid(unsigned int leaf, unsigned int subleaf,
+                unsigned int& eax, unsigned int& ebx,
+                unsigned int& ecx, unsigned int& edx) {
+#if defined(_MSC_VER)
+    int regs[4]{};
+    __cpuidex(regs, static_cast<int>(leaf), static_cast<int>(subleaf));
+    eax = static_cast<unsigned int>(regs[0]);
+    ebx = static_cast<unsigned int>(regs[1]);
+    ecx = static_cast<unsigned int>(regs[2]);
+    edx = static_cast<unsigned int>(regs[3]);
+#else
+    eax = ebx = ecx = edx = 0;
+    __cpuid_count(leaf, subleaf, eax, ebx, ecx, edx);
+#endif
+}
 
 std::string FormatCr1mHwidFromHash(const BYTE hash[32]) {
     std::string h = BytesToUpperHex(hash, 6);
@@ -140,31 +136,27 @@ std::string ReadGpuHardwareSig() {
     return "NO_DXGI_GPU";
 }
 
-void ReadCpuHardware(std::string& outCpuSig, bool& outUnexpectedHv, std::string& outHvVendor) {
-    outUnexpectedHv = false;
-    outHvVendor.clear();
+void ReadCpuHardware(std::string& outCpuSig) {
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     char vendor[13]{};
-    if (__get_cpuid(0, &eax, &ebx, &ecx, &edx)) {
+    QueryCpuid(0, 0, eax, ebx, ecx, edx);
+    if (eax > 0) {
         memcpy(vendor + 0, &ebx, 4);
         memcpy(vendor + 4, &edx, 4);
         memcpy(vendor + 8, &ecx, 4);
     }
 
     unsigned int fms = 0;
-    bool hvPresent = false;
-    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
-        fms = (eax & 0x0FFFFFFFu);
-        hvPresent = ((ecx >> 31) & 1u) != 0;
-    }
+    QueryCpuid(1, 0, eax, ebx, ecx, edx);
+    fms = (eax & 0x0FFFFFFFu);
 
     char brand[49]{};
     unsigned int maxExt = 0;
-    __cpuid_count(0x80000000u, 0, maxExt, ebx, ecx, edx);
+    QueryCpuid(0x80000000u, 0, maxExt, ebx, ecx, edx);
     if (maxExt >= 0x80000004u) {
         for (unsigned int k = 0; k < 3; ++k) {
             unsigned int a2 = 0, b2 = 0, c2 = 0, d2 = 0;
-            __cpuid_count(0x80000002u + k, 0, a2, b2, c2, d2);
+            QueryCpuid(0x80000002u + k, 0, a2, b2, c2, d2);
             memcpy(brand + k * 16 + 0,  &a2, 4);
             memcpy(brand + k * 16 + 4,  &b2, 4);
             memcpy(brand + k * 16 + 8,  &c2, 4);
@@ -172,91 +164,9 @@ void ReadCpuHardware(std::string& outCpuSig, bool& outUnexpectedHv, std::string&
         }
     }
 
-    if (hvPresent) {
-        unsigned int hMax = 0, hb = 0, hc = 0, hd = 0;
-        __cpuid_count(0x40000000u, 0, hMax, hb, hc, hd);
-        char hv[13]{};
-        memcpy(hv + 0, &hb, 4);
-        memcpy(hv + 4, &hc, 4);
-        memcpy(hv + 8, &hd, 4);
-        outHvVendor = Trim(std::string(hv, 12));
-        if (!outHvVendor.empty() && outHvVendor != "Microsoft Hv") {
-            outUnexpectedHv = true;
-        }
-    }
-
     std::ostringstream cs;
     cs << Trim(vendor) << "|" << std::hex << std::uppercase << fms << "|" << ToUpperAscii(Trim(brand));
     outCpuSig = cs.str();
-}
-
-bool IsDummyHardwareSerial(const std::string& s) {
-    std::string u = ToUpperAscii(Trim(s));
-    if (u.empty()) return false;
-    std::string stripped;
-    for (char c : u) {
-        if (std::isalnum(static_cast<unsigned char>(c))) stripped.push_back(c);
-    }
-    if (stripped.size() < 4) return true;
-    bool allSame = true;
-    for (size_t i = 1; i < stripped.size(); ++i) {
-        if (stripped[i] != stripped[0]) { allSame = false; break; }
-    }
-    if (allSame) return true;
-    if (stripped == "123456" || stripped == "12345678" ||
-        stripped == "123456789" || stripped == "0123456789" ||
-        stripped == "DEFAULT" || stripped == "DEFAULTSTRING" ||
-        stripped == "TOBEFILLEDBYOEM" || stripped == "NONE") {
-        return true;
-    }
-    return false;
-}
-
-void ReadPhysicalDiskInfo(bool& outAvail, std::string& outDiskSig, bool& outDummySerial) {
-    outAvail = false;
-    outDiskSig.clear();
-    outDummySerial = false;
-
-    HANDLE hVol = CreateFileW(L"\\\\.\\C:", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (hVol == INVALID_HANDLE_VALUE) return;
-
-    STORAGE_DEVICE_NUMBER sdn{};
-    DWORD bytesRet = 0;
-    bool gotDev = (DeviceIoControl(hVol, IOCTL_STORAGE_GET_DEVICE_NUMBER, NULL, 0, &sdn, sizeof(sdn), &bytesRet, NULL) != FALSE);
-    CloseHandle(hVol);
-    if (!gotDev) return;
-
-    std::wstring drvPath = L"\\\\.\\PhysicalDrive" + std::to_wstring(sdn.DeviceNumber);
-    HANDLE hDisk = CreateFileW(drvPath.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (hDisk == INVALID_HANDLE_VALUE) return;
-
-    STORAGE_PROPERTY_QUERY spq{};
-    spq.PropertyId = StorageDeviceProperty;
-    spq.QueryType  = PropertyStandardQuery;
-    uint8_t buf[1024]{};
-    if (DeviceIoControl(hDisk, IOCTL_STORAGE_QUERY_PROPERTY, &spq, sizeof(spq), buf, sizeof(buf), &bytesRet, NULL) &&
-        bytesRet >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
-        const auto* desc = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buf);
-        auto readOffStr = [&](DWORD off) -> std::string {
-            if (off == 0 || off >= bytesRet) return "";
-            const char* p = reinterpret_cast<const char*>(buf + off);
-            size_t maxLen = bytesRet - off;
-            size_t n = 0;
-            while (n < maxLen && p[n] != '\0') ++n;
-            return Trim(std::string(p, n));
-        };
-        std::string v = readOffStr(desc->VendorIdOffset);
-        std::string p = readOffStr(desc->ProductIdOffset);
-        std::string s = readOffStr(desc->SerialNumberOffset);
-        if (!p.empty() || !s.empty()) {
-            outAvail = true;
-            outDiskSig = ToUpperAscii(v + "|" + p + "|" + s);
-            if (!s.empty() && IsDummyHardwareSerial(s)) {
-                outDummySerial = true;
-            }
-        }
-    }
-    CloseHandle(hDisk);
 }
 
 std::string ReadRegBiosValue(const std::wstring& valName) {
@@ -274,92 +184,20 @@ std::string ReadRegBiosValue(const std::wstring& valName) {
     return res;
 }
 
-bool SealOrOpenBaselineBlob(bool isSeal, const BYTE sealKey[32], HwBaselinePayload& ioPl, HwBaselineDiskBlob& ioBlob) {
-    BCRYPT_ALG_HANDLE hSha = NULL;
-    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&hSha, BCRYPT_SHA256_ALGORITHM, NULL, 0))) {
-        return false;
-    }
-
-    if (isSeal) {
-        ioBlob.hdrMagic = HW_BASE_HDR_MAGIC;
-        if (!BCRYPT_SUCCESS(BCryptGenRandom(NULL, ioBlob.nonce, sizeof(ioBlob.nonce), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
-            uint64_t tc = GetTickCount64() ^ __rdtsc();
-            memcpy(ioBlob.nonce, &tc, 8);
-        }
-    } else {
-        if (ioBlob.hdrMagic != HW_BASE_HDR_MAGIC) {
-            BCryptCloseAlgorithmProvider(hSha, 0);
-            return false;
-        }
-        uint8_t macIn[32 + 8 + sizeof(HwBaselinePayload)]{};
-        memcpy(macIn, sealKey, 32);
-        memcpy(macIn + 32, ioBlob.nonce, 8);
-        memcpy(macIn + 40, ioBlob.cipher, sizeof(HwBaselinePayload));
-        BYTE macFull[32]{};
-        ComputeSha256(hSha, macIn, sizeof(macIn), macFull);
-        uint8_t diff = 0;
-        for (int i = 0; i < 16; ++i) diff |= (macFull[i] ^ ioBlob.mac[i]);
-        SecureZeroMemory(macIn, sizeof(macIn));
-        SecureZeroMemory(macFull, sizeof(macFull));
-        if (diff != 0) {
-            BCryptCloseAlgorithmProvider(hSha, 0);
-            return false;
-        }
-    }
-
-    BYTE streamIn[40]{};
-    memcpy(streamIn, sealKey, 32);
-    memcpy(streamIn + 32, ioBlob.nonce, 8);
-    BYTE blocks[6][32]{};
-    for (int b = 0; b < 6; ++b) {
-        streamIn[32] ^= static_cast<uint8_t>(0x33u + b * 17u);
-        ComputeSha256(hSha, streamIn, sizeof(streamIn), blocks[b]);
-    }
-    SecureZeroMemory(streamIn, sizeof(streamIn));
-
-    uint8_t* plPtr = reinterpret_cast<uint8_t*>(&ioPl);
-    for (size_t i = 0; i < sizeof(HwBaselinePayload); ++i) {
-        uint8_t kb = blocks[i / 32][i % 32];
-        if (isSeal) ioBlob.cipher[i] = plPtr[i] ^ kb;
-        else        plPtr[i] = ioBlob.cipher[i] ^ kb;
-    }
-    SecureZeroMemory(blocks, sizeof(blocks));
-
-    if (isSeal) {
-        uint8_t macIn[32 + 8 + sizeof(HwBaselinePayload)]{};
-        memcpy(macIn, sealKey, 32);
-        memcpy(macIn + 32, ioBlob.nonce, 8);
-        memcpy(macIn + 40, ioBlob.cipher, sizeof(HwBaselinePayload));
-        BYTE macFull[32]{};
-        ComputeSha256(hSha, macIn, sizeof(macIn), macFull);
-        memcpy(ioBlob.mac, macFull, 16);
-        SecureZeroMemory(macIn, sizeof(macIn));
-        SecureZeroMemory(macFull, sizeof(macFull));
-    }
-
-    BCryptCloseAlgorithmProvider(hSha, 0);
-    return isSeal ? true : (ioPl.magic == HW_BASE_MAGIC && ioPl.version == 1);
-}
-
 } // namespace
 
 bool SpoofReport::hasTrialBlockFlag() const {
-    return regVsSmbiosMismatch || boardBaselineDrift;
+    return regVsSmbiosMismatch;
 }
 
 bool SpoofReport::hasPurchaseWarning() const {
-    return regVsSmbiosMismatch || badSmbiosUuid || unexpectedHypervisor ||
-           boardBaselineDrift || dummyDiskSerial || diskBaselineDrift;
+    return regVsSmbiosMismatch || badSmbiosUuid;
 }
 
 std::string SpoofReport::summaryEn() const {
     std::vector<std::string> r;
     if (regVsSmbiosMismatch) r.push_back("Registry BIOS vs Raw SMBIOS mismatch");
     if (badSmbiosUuid)       r.push_back("Invalid/Zeroed/Synthetic SMBIOS System UUID");
-    if (unexpectedHypervisor) r.push_back("Non-Windows Hypervisor/VM active (" + hvVendor + ")");
-    if (dummyDiskSerial)     r.push_back("Anomalous dummy disk serial");
-    if (boardBaselineDrift)  r.push_back("Motherboard/SMBIOS changed since PC baseline");
-    if (diskBaselineDrift)   r.push_back("Physical drive serial changed since PC baseline");
     std::string out;
     for (size_t i = 0; i < r.size(); ++i) {
         if (i) out += "; ";
@@ -372,10 +210,6 @@ std::string SpoofReport::summaryRu() const {
     std::vector<std::string> r;
     if (regVsSmbiosMismatch) r.push_back("\xD0\xA0\xD0\xB0\xD1\x81\xD1\x85\xD0\xBE\xD0\xB6\xD0\xB4\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD1\x80\xD0\xB5\xD0\xB5\xD1\x81\xD1\x82\xD1\x80\xD0\xB0 BIOS \xD0\xB8 SMBIOS");
     if (badSmbiosUuid)       r.push_back("\xD0\x9D\xD0\xB5\xD0\xBA\xD0\xBE\xD1\x80\xD1\x80\xD0\xB5\xD0\xBA\xD1\x82\xD0\xBD\xD1\x8B\xD0\xB9/\xD1\x84\xD0\xB8\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD1\x8B\xD0\xB9 SMBIOS UUID");
-    if (unexpectedHypervisor) r.push_back("\xD0\x90\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB5\xD0\xBD \xD1\x81\xD1\x82\xD0\xBE\xD1\x80\xD0\xBE\xD0\xBD\xD0\xBD\xD0\xB8\xD0\xB9 \xD0\xB3\xD0\xB8\xD0\xBF\xD0\xB5\xD1\x80\xD0\xB2\xD0\xB8\xD0\xB7\xD0\xBE\xD1\x80/VM (" + hvVendor + ")");
-    if (dummyDiskSerial)     r.push_back("\xD0\xA4\xD0\xB8\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD1\x8B\xD0\xB9 \xD1\x81\xD0\xB5\xD1\x80\xD0\xB8\xD0\xB9\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xBD\xD0\xBE\xD0\xBC\xD0\xB5\xD1\x80 \xD0\xB4\xD0\xB8\xD1\x81\xD0\xBA\xD0\xB0");
-    if (boardBaselineDrift)  r.push_back("SMBIOS/\xD0\x9F\xD0\xBB\xD0\xB0\xD1\x82\xD0\xB0 \xD0\xB8\xD0\xB7\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xBB\xD0\xB8\xD1\x81\xD1\x8C \xD0\xBE\xD1\x82\xD0\xBD\xD0\xBE\xD1\x81\xD0\xB8\xD1\x82\xD0\xB5\xD0\xBB\xD1\x8C\xD0\xBD\xD0\xBE \xD0\xB1\xD0\xB0\xD0\xB7\xD1\x8B \xD0\x9F\xD0\x9A");
-    if (diskBaselineDrift)   r.push_back("\xD0\xA1\xD0\xB5\xD1\x80\xD0\xB8\xD0\xB9\xD0\xBD\xD0\xB8\xD0\xBA \xD0\xB4\xD0\xB8\xD1\x81\xD0\xBA\xD0\xB0 \xD0\xB8\xD0\xB7\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xBB\xD1\x81\xD1\x8F \xD0\xBE\xD1\x82\xD0\xBD\xD0\xBE\xD1\x81\xD0\xB8\xD1\x82\xD0\xB5\xD0\xBB\xD1\x8C\xD0\xBD\xD0\xBE \xD0\xB1\xD0\xB0\xD0\xB7\xD1\x8B \xD0\x9F\xD0\x9A");
     std::string out;
     for (size_t i = 0; i < r.size(); ++i) {
         if (i) out += "; ";
@@ -436,7 +270,7 @@ SmbiosSnapshot ReadSmbiosSnapshot() {
 HwidBundle ComputeHwidBundle() {
     HwidBundle hb;
 
-    // 1. Legacy V1 HWID (preserved for legacy trial anchor decryption)
+    // 1. Legacy V1 HWID
     std::string guid;
     {
         HKEY hKey = NULL;
@@ -467,12 +301,9 @@ HwidBundle ComputeHwidBundle() {
         SecureZeroMemory(h1, sizeof(h1));
     }
 
-    // 2. Physical Silicon Hardware Profile (V2 HWID + Trial Phys Anchor + Spoofer Audit)
-    std::string cpuSig, hvVendor;
-    bool unexpHv = false;
-    ReadCpuHardware(cpuSig, unexpHv, hvVendor);
-    hb.spoof.unexpectedHypervisor = unexpHv;
-    hb.spoof.hvVendor = hvVendor;
+    // 2. Physical Silicon Hardware Profile (V2 HWID + Trial Phys Anchor, 100% compatible with existing licenses)
+    std::string cpuSig;
+    ReadCpuHardware(cpuSig);
 
     SmbiosSnapshot smbios = ReadSmbiosSnapshot();
     if (smbios.uuidAllZero || smbios.uuidAllFF || smbios.uuidMalformed) {
@@ -493,11 +324,6 @@ HwidBundle ComputeHwidBundle() {
     }
 
     std::string gpuSig = ReadGpuHardwareSig();
-
-    bool diskAvail = false, dummyDisk = false;
-    std::string diskSig;
-    ReadPhysicalDiskInfo(diskAvail, diskSig, dummyDisk);
-    hb.spoof.dummyDiskSerial = dummyDisk;
 
     // Exclude volatile BIOS version so motherboard BIOS updates never break V2 keys
     std::string boardSig = ToUpperAscii(
@@ -523,79 +349,8 @@ HwidBundle ComputeHwidBundle() {
         SecureZeroMemory(ht, sizeof(ht));
     }
 
-    // 3. Sealed Local Hardware Baseline Drift Check (keyed to immutable CPU + GPU)
-    BYTE cpuSha[32]{}, gpuSha[32]{}, boardSha[32]{}, diskSha[32]{}, v1Sha[32]{};
-    ComputeSha256Bytes(cpuSig.data(), cpuSig.size(), cpuSha);
-    ComputeSha256Bytes(gpuSig.data(), gpuSig.size(), gpuSha);
-    ComputeSha256Bytes(boardSig.data(), boardSig.size(), boardSha);
-    if (diskAvail) ComputeSha256Bytes(diskSig.data(), diskSig.size(), diskSha);
-    ComputeSha256Bytes(hb.v1.data(), hb.v1.size(), v1Sha);
-
-    BYTE baseKeyMat[84]{}, sealKey[32]{};
-    static constexpr char kBaseSalt[] = "CR1M_HWB_PUB_K1|";
-    constexpr size_t kBaseSaltLen = sizeof(kBaseSalt) - 1;
-    memcpy(baseKeyMat, kBaseSalt, kBaseSaltLen);
-    memcpy(baseKeyMat + kBaseSaltLen, cpuSha, 32);
-    memcpy(baseKeyMat + kBaseSaltLen + 32, gpuSha, 32);
-    ComputeSha256Bytes(baseKeyMat, kBaseSaltLen + 64, sealKey);
-    SecureZeroMemory(baseKeyMat, sizeof(baseKeyMat));
-
-    std::string p1Dir = GetAppDataBaseDir();
-    std::string p1    = p1Dir + "\\.hw_base_pub.dat";
-    std::string p2Dir = GetProgramDataBaseDir();
-    std::string p2    = p2Dir.empty() ? std::string("") : (p2Dir + "\\.pub_hw_base.dat");
-
-    bool haveBase = false;
-    HwBaselinePayload storedBase{};
-    for (int idx = 0; idx < 2; ++idx) {
-        const std::string& bp = (idx == 0) ? p2 : p1;
-        if (bp.empty()) continue;
-        bool ex = false;
-        std::vector<uint8_t> bytes;
-        if (ReadFileBytes(bp, bytes, ex) && ex && bytes.size() == sizeof(HwBaselineDiskBlob)) {
-            HwBaselineDiskBlob b{};
-            memcpy(&b, bytes.data(), sizeof(b));
-            HwBaselinePayload pl{};
-            if (SealOrOpenBaselineBlob(false, sealKey, pl, b)) {
-                storedBase = pl;
-                haveBase = true;
-                break;
-            }
-        }
-    }
-
-    if (haveBase) {
-        if (memcmp(storedBase.cpuSha, cpuSha, 32) == 0 && memcmp(storedBase.gpuSha, gpuSha, 32) == 0) {
-            if (memcmp(storedBase.boardSha, boardSha, 32) != 0) hb.spoof.boardBaselineDrift = true;
-            if (storedBase.hasDisk && diskAvail && memcmp(storedBase.diskSha, diskSha, 32) != 0) hb.spoof.diskBaselineDrift = true;
-            if (memcmp(storedBase.v1Sha, v1Sha, 32) != 0) hb.spoof.osGuidDrift = true;
-        }
-    } else {
-        HwBaselinePayload fresh{};
-        fresh.magic = HW_BASE_MAGIC;
-        fresh.version = 1;
-        memcpy(fresh.cpuSha, cpuSha, 32);
-        memcpy(fresh.gpuSha, gpuSha, 32);
-        memcpy(fresh.boardSha, boardSha, 32);
-        if (diskAvail) memcpy(fresh.diskSha, diskSha, 32);
-        memcpy(fresh.v1Sha, v1Sha, 32);
-        fresh.hasDisk = diskAvail ? 1 : 0;
-        HwBaselineDiskBlob sb{};
-        if (SealOrOpenBaselineBlob(true, sealKey, fresh, sb)) {
-            if (!p1Dir.empty()) WriteFileBytesHidden(p1Dir, p1, &sb, sizeof(sb));
-            if (!p2Dir.empty()) WriteFileBytesHidden(p2Dir, p2, &sb, sizeof(sb));
-        }
-    }
-
-    SecureZeroMemory(sealKey, sizeof(sealKey));
-    SecureZeroMemory(cpuSha, sizeof(cpuSha));
-    SecureZeroMemory(gpuSha, sizeof(gpuSha));
-    SecureZeroMemory(boardSha, sizeof(boardSha));
-    SecureZeroMemory(diskSha, sizeof(diskSha));
-    SecureZeroMemory(v1Sha, sizeof(v1Sha));
     WipeStr(cpuSig);
     WipeStr(boardSig);
-    WipeStr(diskSig);
     return hb;
 }
 

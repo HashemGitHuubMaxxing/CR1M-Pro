@@ -22,6 +22,7 @@ struct CaveBuilder {
     void u64(uint64_t v) { for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>(v >> (i * 8))); }
     void bytes(const std::initializer_list<uint8_t>& il) { buf.insert(buf.end(), il.begin(), il.end()); }
     void padTo(size_t n) { while (buf.size() < n) buf.push_back(0x90); }
+    void padZeroTo(size_t n) { while (buf.size() < n) buf.push_back(0x00); }
     size_t jcc32(uint8_t cc) { u8(0x0F); u8(cc); size_t p = pos(); u32(0); return p; }
     size_t jmp32() { u8(0xE9); size_t p = pos(); u32(0); return p; }
     void patch32(size_t off, size_t target) {
@@ -38,6 +39,11 @@ struct CaveBuilder {
     }
 };
 
+inline constexpr size_t   kCaveTotalSize    = 0x2000u; // Page 0 (RW data) + Page 1 (RX code)
+inline constexpr size_t   kCaveCodeOffset   = 0x1000u;
+inline constexpr size_t   kCaveSwitchOffset = 0x1800u;
+
+inline constexpr uint32_t kCaveMagicCrm65 = 0x35364D43u; // Legacy single-page "CM65"
 inline constexpr uint32_t kCaveMagicCrm64 = 0x34364D43u; // Legacy "CM64"
 inline constexpr uint32_t kCaveMagicCrm63 = 0x33364D43u;
 inline constexpr uint32_t kCaveMagicCrm62 = 0x32364D43u;

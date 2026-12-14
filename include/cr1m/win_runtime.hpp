@@ -25,18 +25,4 @@ struct WinApiTable {
 WinApiTable& Api();
 bool InitWinApis();
 
-HANDLE DynOpenProcess(DWORD access, BOOL inherit, DWORD pid);
-LPVOID DynVirtualAllocEx(HANDLE hProc, LPVOID addr, SIZE_T size, DWORD allocType, DWORD prot);
-BOOL   DynVirtualProtectEx(HANDLE hProc, LPVOID addr, SIZE_T size, DWORD newProt, PDWORD oldProt);
-BOOL   DynWriteProcessMemory(HANDLE hProc, LPVOID addr, LPCVOID buf, SIZE_T size, SIZE_T* written);
-BOOL   DynReadProcessMemory(HANDLE hProc, LPCVOID addr, LPVOID buf, SIZE_T size, SIZE_T* read);
-HANDLE DynCreateToolhelp32Snapshot(DWORD flags, DWORD pid);
-BOOL   DynProcess32FirstW(HANDLE snap, LPPROCESSENTRY32W entry);
-BOOL   DynProcess32NextW(HANDLE snap, LPPROCESSENTRY32W entry);
-BOOL   DynModule32FirstW(HANDLE snap, LPMODULEENTRY32W entry);
-BOOL   DynModule32NextW(HANDLE snap, LPMODULEENTRY32W entry);
-BOOL   DynThread32First(HANDLE snap, LPTHREADENTRY32 entry);
-BOOL   DynThread32Next(HANDLE snap, LPTHREADENTRY32 entry);
-BOOL   DynQueryFullProcessImageNameW(HANDLE hProc, DWORD flags, LPWSTR path, PDWORD size);
-
 } // namespace cr1m::runtime

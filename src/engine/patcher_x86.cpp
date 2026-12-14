@@ -79,7 +79,7 @@ void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionStat
 
     wchar_t exePath[MAX_PATH * 2]{};
     DWORD exeLen = static_cast<DWORD>(sizeof(exePath) / sizeof(exePath[0]));
-    if (runtime::DynQueryFullProcessImageNameW(hProc, 0, exePath, &exeLen) && exeLen > 0) {
+    if (QueryFullProcessImageNameW(hProc, 0, exePath, &exeLen) && exeLen > 0) {
         bool regOk = EnsureExeGpuPreferences(exePath, allowSwapEffectUpgrade, outExeSwapBefore);
         if (outRegOk) *outRegOk = regOk;
     }
@@ -94,18 +94,18 @@ void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionStat
 
     uintptr_t cefBase = 0, cefEnd = 0;
     {
-        HANDLE hModSnap = runtime::DynCreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        HANDLE hModSnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
         if (hModSnap != INVALID_HANDLE_VALUE) {
             MODULEENTRY32W me{};
             me.dwSize = sizeof(me);
-            if (runtime::DynModule32FirstW(hModSnap, &me)) {
+            if (Module32FirstW(hModSnap, &me)) {
                 do {
                     if (_wcsicmp(me.szModule, L"libcef.dll") == 0) {
                         cefBase = reinterpret_cast<uintptr_t>(me.modBaseAddr);
                         cefEnd  = cefBase + static_cast<uintptr_t>(me.modBaseSize);
                         break;
                     }
-                } while (runtime::DynModule32NextW(hModSnap, &me));
+                } while (Module32NextW(hModSnap, &me));
             }
             CloseHandle(hModSnap);
         }
@@ -116,7 +116,7 @@ void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionStat
         pNtQit = reinterpret_cast<FnNtQit>(GetProcAddress(hNt, "NtQueryInformationThread"));
     }
 
-    HANDLE hSnap = runtime::DynCreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (hSnap != INVALID_HANDLE_VALUE) {
         THREADENTRY32 te{};
         te.dwSize = sizeof(te);
@@ -124,7 +124,7 @@ void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionStat
         uint64_t earliestCreate = UINT64_MAX;
         struct TidCpu { DWORD tid; uint64_t cpu100ns; uint64_t create100ns; bool isCef; };
         std::vector<TidCpu> tids;
-        if (runtime::DynThread32First(hSnap, &te)) {
+        if (Thread32First(hSnap, &te)) {
             do {
                 if (te.th32OwnerProcessID == pid) {
                     if (mainTid == 0) mainTid = te.th32ThreadID;
@@ -150,7 +150,7 @@ void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionStat
                         CloseHandle(ht);
                     }
                 }
-            } while (runtime::DynThread32Next(hSnap, &te));
+            } while (Thread32Next(hSnap, &te));
         }
         CloseHandle(hSnap);
         DWORD renderTid = 0;
@@ -207,33 +207,34 @@ void RevertModEffects(ModSessionState& sess) {
             uint64_t expiredLease = 1ULL;
             uint32_t zeroPres = 0;
             SIZE_T bw = 0;
-            runtime::DynWriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x04), &fps60, 4, &bw);
-            runtime::DynWriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x08), &zeroTicks, 8, &bw);
-            runtime::DynWriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &expiredLease, 8, &bw);
-            runtime::DynWriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x60), &zeroPres, 4, &bw);
-            FlushInstructionCache(sess.hProc, reinterpret_cast<LPCVOID>(sess.caveBase), 0x400);
+            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x04), &fps60, 4, &bw);
+            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x08), &zeroTicks, 8, &bw);
+            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &expiredLease, 8, &bw);
+            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x60), &zeroPres, 4, &bw);
         }
 
-        for (auto it = sess.backups.rbegin(); it != sess.backups.rend(); ++it) {
-            DWORD oldProt = 0;
-            LPVOID addr = reinterpret_cast<LPVOID>(sess.baseAddr + it->rva);
-            if (runtime::DynVirtualProtectEx(sess.hProc, addr, it->orig.size(), PAGE_EXECUTE_READWRITE, &oldProt)) {
-                SIZE_T bw = 0;
-                runtime::DynWriteProcessMemory(sess.hProc, addr, it->orig.data(), it->orig.size(), &bw);
-                FlushInstructionCache(sess.hProc, addr, it->orig.size());
-                DWORD dummy = 0;
-                runtime::DynVirtualProtectEx(sess.hProc, addr, it->orig.size(), oldProt, &dummy);
+        if (freeze.isFrozen()) {
+            for (auto it = sess.backups.rbegin(); it != sess.backups.rend(); ++it) {
+                DWORD oldProt = 0;
+                LPVOID addr = reinterpret_cast<LPVOID>(sess.baseAddr + it->rva);
+                if (VirtualProtectEx(sess.hProc, addr, it->orig.size(), PAGE_READWRITE, &oldProt)) {
+                    SIZE_T bw = 0;
+                    WriteProcessMemory(sess.hProc, addr, it->orig.data(), it->orig.size(), &bw);
+                    FlushInstructionCache(sess.hProc, addr, it->orig.size());
+                    DWORD dummy = 0;
+                    VirtualProtectEx(sess.hProc, addr, it->orig.size(), oldProt, &dummy);
+                }
             }
         }
 
         if (sess.fpsLimRva) {
             DWORD oldProt = 0;
             LPVOID addr = reinterpret_cast<LPVOID>(sess.baseAddr + sess.fpsLimRva);
-            if (runtime::DynVirtualProtectEx(sess.hProc, addr, 4, PAGE_READWRITE, &oldProt)) {
+            if (VirtualProtectEx(sess.hProc, addr, 4, PAGE_READWRITE, &oldProt)) {
                 SIZE_T bw = 0;
-                runtime::DynWriteProcessMemory(sess.hProc, addr, &sess.origFpsLimit, 4, &bw);
+                WriteProcessMemory(sess.hProc, addr, &sess.origFpsLimit, 4, &bw);
                 DWORD dummy = 0;
-                runtime::DynVirtualProtectEx(sess.hProc, addr, 4, oldProt, &dummy);
+                VirtualProtectEx(sess.hProc, addr, 4, oldProt, &dummy);
             }
         }
     }
@@ -429,6 +430,10 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     if (rPrecacheCamo1) guardRanges.push_back({ base + rPrecacheCamo1, 5 });
     if (rPrecacheCamo2) guardRanges.push_back({ base + rPrecacheCamo2, 5 });
     ScopedProcessFreeze freeze(hp, targetPid, false, guardRanges);
+    if (!freeze.isFrozen()) {
+        ++report.failCount;
+        return false;
+    }
     uint8_t fpsB[4];
     memcpy(fpsB, &targetFps, 4);
     if (fpsLimRva) {
@@ -641,9 +646,13 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
             } else if (curSw[0] == 0xE9) {
                 int32_t tRel = *reinterpret_cast<int32_t*>(curSw + 1);
                 uint32_t tramp = static_cast<uint32_t>(base) + rSwitchT + 5 + static_cast<uint32_t>(tRel);
-                uint8_t tr[10]{};
-                if (ReadMem(hp, tramp, tr, 10) && tr[0] == 0xBF && tr[5] == 0xE9) {
-                    switchJoinVa = tramp + 10 + *reinterpret_cast<uint32_t*>(tr + 6);
+                uint8_t tr[11]{};
+                if (ReadMem(hp, tramp, tr, 11)) {
+                    if (tr[0] == 0x8B && tr[1] == 0x3D && tr[6] == 0xE9) {
+                        switchJoinVa = tramp + 11 + *reinterpret_cast<uint32_t*>(tr + 7);
+                    } else if (tr[0] == 0xBF && tr[5] == 0xE9) {
+                        switchJoinVa = tramp + 10 + *reinterpret_cast<uint32_t*>(tr + 6);
+                    }
                 }
             }
         }
@@ -657,10 +666,12 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
             int32_t rel = *reinterpret_cast<int32_t*>(curLb + 1);
             uintptr_t cand = base + rLoopB + 5 + rel;
             uint32_t mag = 0;
-            if (cand >= 0x80 && ReadMem(hp, cand - 0x80, &mag, 4)) {
-                if (mag == caveMagic) existingCave = cand - 0x80;
-                else if (mag == kCaveMagicCrm64 || mag == kCaveMagicCrm63 || mag == kCaveMagicCrm62 ||
-                         mag == kCaveMagicCrm61 || mag == kCaveMagicCrm6) {
+            if (cand >= kCaveCodeOffset && ReadMem(hp, cand - kCaveCodeOffset, &mag, 4) && mag == caveMagic) {
+                existingCave = cand - kCaveCodeOffset;
+            }
+            if (!existingCave && cand >= 0x80 && ReadMem(hp, cand - 0x80, &mag, 4)) {
+                if (mag == kCaveMagicCrm65 || mag == kCaveMagicCrm64 || mag == kCaveMagicCrm63 ||
+                    mag == kCaveMagicCrm62 || mag == kCaveMagicCrm61 || mag == kCaveMagicCrm6) {
                     legacyCave = cand - 0x80;
                     legacyIsCrm6 = true;
                 }
@@ -679,60 +690,64 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
 
         if (existingCave) {
             SIZE_T bw = 0;
-            runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x04), &targetFps, 4, &bw);
-            runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x08), &ticks, 8, &bw);
-            runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x50), &initLeaseQpc, 8, &bw);
+            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x04), &targetFps, 4, &bw);
+            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x08), &ticks, 8, &bw);
+            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x50), &initLeaseQpc, 8, &bw);
             uint64_t curH = 0;
             if (ReadMem(hp, existingCave + 0x58, &curH, 8)) {
                 if (forceSpin && curH != 0) {
                     uint64_t z = 0;
-                    runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &z, 8, &bw);
+                    WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &z, 8, &bw);
                 } else if (!forceSpin && curH == 0) {
                     uint64_t newH = CreateHighResRemoteTimer(hp);
-                    if (newH) runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &newH, 8, &bw);
+                    if (newH) WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &newH, 8, &bw);
                 }
             }
             if (switchJoinVa) {
-                runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x801), &targetFps, 4, &bw);
+                // SwitchT stub reads targetFps dynamically from Page 0 (existingCave + 0x04)
                 swOk = true;
             }
-            FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(existingCave), 0x900);
             if (sess) sess->caveBase = existingCave;
             ++report.okCount;
             report.pacerOk = true;
             if (!swOk) ++report.failCount;
         } else if (legacyCave || (curLb[0] == 0xFF && curLb[1] == 0x15)) {
             uintptr_t caveBase = reinterpret_cast<uintptr_t>(
-                runtime::DynVirtualAllocEx(hp, NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+                VirtualAllocEx(hp, NULL, kCaveTotalSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
             if (!caveBase || caveBase > 0xFFFF0000ULL) {
+                if (caveBase) VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
                 ++report.failCount;
             } else {
                 Crm6TimerBindings tb = PrepareCrm6Timers(hp, targetPid, false, static_cast<uint64_t>(qf.QuadPart), forceSpin);
                 auto cave = BuildX86Cave(static_cast<uint32_t>(caveBase), targetFps, ticks,
                                          static_cast<uint32_t>(base + iat.pQpcRva),
                                          static_cast<uint32_t>(base + iat.pSleepRva),
-                                         switchJoinVa ? switchJoinVa : static_cast<uint32_t>(caveBase + 0x800),
+                                         switchJoinVa ? switchJoinVa : static_cast<uint32_t>(caveBase + kCaveSwitchOffset),
                                          tb, 0u, proof);
-                if (cave.size() < 0x80A) {
+                if (cave.size() < kCaveSwitchOffset + 11u) {
+                    VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
                     ++report.failCount;
                 } else {
                     memcpy(cave.data() + 0x50, &initLeaseQpc, 8);
                     SIZE_T bw = 0;
-                    if (!runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(caveBase), cave.data(), cave.size(), &bw) ||
-                        bw != cave.size()) {
+                    DWORD oldCodeProt = 0;
+                    if (!WriteProcessMemory(hp, reinterpret_cast<LPVOID>(caveBase), cave.data(), cave.size(), &bw) ||
+                        bw != cave.size() ||
+                        !VirtualProtectEx(hp, reinterpret_cast<LPVOID>(caveBase + kCaveCodeOffset), 0x1000, PAGE_EXECUTE_READ, &oldCodeProt)) {
+                        VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
                         ++report.failCount;
                     } else {
-                        FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(caveBase), cave.size());
+                        FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(caveBase + kCaveCodeOffset), 0x1000);
                         if (sess) sess->caveBase = caveBase;
 
-                        int32_t relLb = static_cast<int32_t>(static_cast<uint32_t>(caveBase + 0x80) -
+                        int32_t relLb = static_cast<int32_t>(static_cast<uint32_t>(caveBase + kCaveCodeOffset) -
                                                              (static_cast<uint32_t>(base) + rLoopB + 5));
                         uint8_t lbHook[6] = { 0xE8, 0, 0, 0, 0, 0x90 };
                         memcpy(lbHook + 1, &relLb, 4);
                         report.pacerOk = ApplyPatchLogged(hp, base, rLoopB, lbHook, 6, report, sess);
 
                         if (rSwitchT && switchJoinVa) {
-                            int32_t relSw = static_cast<int32_t>(static_cast<uint32_t>(caveBase + 0x800) -
+                            int32_t relSw = static_cast<int32_t>(static_cast<uint32_t>(caveBase + kCaveSwitchOffset) -
                                                                  (static_cast<uint32_t>(base) + rSwitchT + 5));
                             uint8_t swHook[8] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90 };
                             memcpy(swHook + 1, &relSw, 4);
@@ -743,10 +758,10 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
 
                         if (report.pacerOk && legacyCave) {
                             uint64_t zeroTicks = 0;
-                            runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x08), &zeroTicks, 8, &bw);
+                            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x08), &zeroTicks, 8, &bw);
                             if (legacyIsCrm6) {
                                 uint32_t zeroPres = 0;
-                                runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x60), &zeroPres, 4, &bw);
+                                WriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x60), &zeroPres, 4, &bw);
                             }
                         }
                     }

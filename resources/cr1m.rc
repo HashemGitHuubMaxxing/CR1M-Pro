@@ -1,0 +1,33 @@
+#include <winver.h>
+
+1 ICON "cr1m_icon.ico"
+1 24 "cr1m.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 2,6,0,0
+ PRODUCTVERSION 2,6,0,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "CR1M\0"
+            VALUE "FileDescription",  "CR1M Pro Mod - World of Tanks Blitz Optimizer\0"
+            VALUE "FileVersion",      "2.6.0.0\0"
+            VALUE "InternalName",     "CR1M Pro\0"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 CR1M\0"
+            VALUE "OriginalFilename", "CR1M Pro.exe\0"
+            VALUE "ProductName",      "CR1M Pro Mod\0"
+            VALUE "ProductVersion",   "2.6.0.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END

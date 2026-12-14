@@ -23,11 +23,11 @@ bool FileExistsW(const std::wstring& p) {
 
 bool MatchesStorePath(DWORD pid, const std::string& storeFilter) {
     if (storeFilter == "AUTO" || storeFilter.empty()) return true;
-    HANDLE hq = runtime::DynOpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    HANDLE hq = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hq) return false;
     wchar_t wpath[MAX_PATH * 2]{};
-    DWORD len = _countof(wpath);
-    BOOL ok = runtime::DynQueryFullProcessImageNameW(hq, 0, wpath, &len);
+    DWORD len = static_cast<DWORD>(sizeof(wpath) / sizeof(wpath[0]));
+    BOOL ok = QueryFullProcessImageNameW(hq, 0, wpath, &len);
     BOOL wow64 = FALSE;
     IsWow64Process(hq, &wow64);
     CloseHandle(hq);
@@ -159,19 +159,19 @@ std::string FormatPidState(DWORD p) {
 } // namespace
 
 DWORD FindWotbPid(const std::string& storeFilter, DWORD ignorePid) {
-    HANDLE s = runtime::DynCreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (s == INVALID_HANDLE_VALUE) return 0;
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     DWORD pid = 0;
-    if (runtime::DynProcess32FirstW(s, &pe)) {
+    if (Process32FirstW(s, &pe)) {
         do {
             if (pe.th32ProcessID != ignorePid && _wcsicmp(pe.szExeFile, L"wotblitz.exe") == 0 &&
                 MatchesStorePath(pe.th32ProcessID, storeFilter)) {
                 pid = pe.th32ProcessID;
                 break;
             }
-        } while (runtime::DynProcess32NextW(s, &pe));
+        } while (Process32NextW(s, &pe));
     }
     CloseHandle(s);
     return pid;
@@ -298,7 +298,7 @@ bool TerminateAndRelaunchClient(const std::string& store, DWORD oldPid, HANDLE& 
         hProc = NULL;
     }
     if (oldPid != 0) {
-        HANDLE hTerm = runtime::DynOpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, oldPid);
+        HANDLE hTerm = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, oldPid);
         if (hTerm) {
             TerminateProcess(hTerm, 0);
             WaitForSingleObject(hTerm, 5000);

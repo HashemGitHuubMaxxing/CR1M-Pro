@@ -26,16 +26,11 @@ void CreateDirW(const std::wstring& dir);
 bool ReadFileUtf8W(const std::wstring& path, std::string& out);
 bool WriteFileUtf8W(const std::wstring& path, const std::string& data);
 bool ReadFileBytes(const std::string& path, std::vector<uint8_t>& out, bool& exists);
-void WriteFileBytesHidden(const std::string& dir, const std::string& path, const void* data, size_t len);
 bool SaveLicenseKeyAtomic(const std::string& licDir, const std::string& licPath, const std::string& content);
 
 std::string CleanKeyPaste(const std::string& raw);
 std::string GetAppDataBaseDir();
-std::string GetLocalAppDataDirA();
-std::string GetProgramDataBaseDir();
-std::string GetPublicDocsDirA();
 
-void ShredAndDeleteFileW(const std::wstring& path);
 void PurgeLegacyDebugLogs();
 void SetColor(WORD attr);
 
@@ -52,5 +47,6 @@ std::string MaskLicenseKeyForDisplay(const std::string& key);
 bool JsonFindValueStart(const std::string& json, const std::string& key, size_t& outPos);
 bool JsonExtractStringField(const std::string& json, const std::string& key, std::string& outVal);
 bool JsonExtractBoolField(const std::string& json, const std::string& key, bool& outVal);
+bool JsonExtractUint64Field(const std::string& json, const std::string& key, uint64_t& outVal);
 
 } // namespace cr1m

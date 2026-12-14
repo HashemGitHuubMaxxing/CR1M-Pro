@@ -116,7 +116,7 @@ void CheckOrSetAdlxFreeSync(bool applyEnable, bool& outSupported, bool& outEnabl
     outChecked = false; outSupported = false; outEnabled = false;
     if (outSupportedCount) *outSupportedCount = 0;
     if (outEnabledCount) *outEnabledCount = 0;
-    HMODULE adlx = LoadLibraryW(L"amdadlx64.dll");
+    HMODULE adlx = LoadLibraryExW(L"amdadlx64.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!adlx) return;
     using FnQVer = int (*)(uint64_t*, const char**);
     using FnInit = int (*)(uint64_t, void**);
@@ -175,7 +175,7 @@ void CheckOrSetAdlxFreeSync(bool applyEnable, bool& outSupported, bool& outEnabl
 void CheckOrSetNvDrsGsync(int actionMode, bool& outChecked, uint32_t& outMode) {
     outChecked = false; outMode = 0;
     HMODULE nv = GetModuleHandleW(L"nvapi64.dll");
-    if (!nv) nv = LoadLibraryW(L"nvapi64.dll"); // Retained to avoid driver teardown crash on exit
+    if (!nv) nv = LoadLibraryExW(L"nvapi64.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32); // Retained to avoid driver teardown crash on exit
     if (!nv) return;
     auto qi = reinterpret_cast<void* (__cdecl*)(unsigned int)>(GetProcAddress(nv, "nvapi_QueryInterface"));
     if (!qi) return;
@@ -565,8 +565,8 @@ bool TryLaunchFileOrShellW(const std::wstring& target) {
 
 bool OpenGpuControlPanel(bool preferNvidia, bool preferAmd) {
     wchar_t pfBuf[MAX_PATH]{};
-    DWORD pfLen = GetEnvironmentVariableW(L"ProgramFiles", pfBuf, static_cast<DWORD>(_countof(pfBuf)));
-    std::wstring pf = (pfLen > 0 && pfLen < _countof(pfBuf)) ? std::wstring(pfBuf, pfLen) : L"C:\\Program Files";
+    DWORD pfLen = GetEnvironmentVariableW(L"ProgramFiles", pfBuf, static_cast<DWORD>(sizeof(pfBuf) / sizeof(pfBuf[0])));
+    std::wstring pf = (pfLen > 0 && pfLen < static_cast<DWORD>(sizeof(pfBuf) / sizeof(pfBuf[0]))) ? std::wstring(pfBuf, pfLen) : L"C:\\Program Files";
 
     if (preferNvidia) {
         std::wstring nvApp = pf + L"\\NVIDIA Corporation\\NVIDIA App\\CEF\\NVIDIA App.exe";
@@ -775,18 +775,18 @@ UmdVendor ClassifyUmdModuleName(const std::wstring& modName) {
 
 UmdVendor DetectProcessLoadedUmdVendor(DWORD pid) {
     if (pid == 0) return UmdVendor::Unknown;
-    HANDLE hSnap = runtime::DynCreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (hSnap == INVALID_HANDLE_VALUE) return UmdVendor::Unknown;
     MODULEENTRY32W me{};
     me.dwSize = sizeof(me);
     bool hasNv = false, hasAmd = false, hasIntel = false;
-    if (runtime::DynModule32FirstW(hSnap, &me)) {
+    if (Module32FirstW(hSnap, &me)) {
         do {
             UmdVendor v = ClassifyUmdModuleName(me.szModule);
             if (v == UmdVendor::Nvidia) hasNv = true;
             else if (v == UmdVendor::Amd) hasAmd = true;
             else if (v == UmdVendor::Intel) hasIntel = true;
-        } while (runtime::DynModule32NextW(hSnap, &me));
+        } while (Module32NextW(hSnap, &me));
     }
     CloseHandle(hSnap);
     if (hasNv) return UmdVendor::Nvidia;

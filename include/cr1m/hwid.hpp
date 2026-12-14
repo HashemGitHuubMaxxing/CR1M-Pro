@@ -27,12 +27,6 @@ struct SmbiosSnapshot {
 struct SpoofReport {
     bool regVsSmbiosMismatch = false;
     bool badSmbiosUuid = false;
-    bool unexpectedHypervisor = false;
-    bool dummyDiskSerial = false;
-    bool boardBaselineDrift = false;
-    bool diskBaselineDrift = false;
-    bool osGuidDrift = false;
-    std::string hvVendor;
 
     bool hasTrialBlockFlag() const;
     bool hasPurchaseWarning() const;

@@ -93,29 +93,87 @@ void ModSessionState::recordOriginal(uint32_t rva, const std::vector<uint8_t>& c
     backups.push_back({ rva, curBytes });
 }
 
-ScopedProcessFreeze::ScopedProcessFreeze(HANDLE hp) : hProc_(hp) {
+bool ScopedProcessFreeze::suspendTarget(DWORD pid) {
     auto& api = runtime::Api();
-    if (hProc_ && api.pNtSuspend && api.pNtResume) {
-        if (api.pNtSuspend(hProc_) == 0) frozen_ = true;
+    if (hProc_ && api.pNtSuspend && api.pNtResume && api.pNtSuspend(hProc_) == 0) {
+        frozen_ = true;
+        usedNtSuspend_ = true;
+        return true;
+    }
+    if (pid == 0 && hProc_) {
+        pid = GetProcessId(hProc_);
+    }
+    if (pid == 0) return false;
+
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) return false;
+
+    bool anyFound = false;
+    bool allSuspended = true;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(hSnap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != pid) continue;
+            anyFound = true;
+            HANDLE ht = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+            if (!ht) {
+                allSuspended = false;
+                break;
+            }
+            if (SuspendThread(ht) == static_cast<DWORD>(-1)) {
+                CloseHandle(ht);
+                allSuspended = false;
+                break;
+            }
+            suspendedThreads_.push_back(ht);
+        } while (Thread32Next(hSnap, &te));
+    }
+    CloseHandle(hSnap);
+
+    if (!anyFound || !allSuspended) {
+        resumeTarget();
+        return false;
+    }
+    frozen_ = true;
+    usedNtSuspend_ = false;
+    return true;
+}
+
+void ScopedProcessFreeze::resumeTarget() {
+    auto& api = runtime::Api();
+    if (usedNtSuspend_) {
+        if (frozen_ && api.pNtResume) api.pNtResume(hProc_);
+        usedNtSuspend_ = false;
+    }
+    for (HANDLE ht : suspendedThreads_) {
+        ResumeThread(ht);
+        CloseHandle(ht);
+    }
+    suspendedThreads_.clear();
+    frozen_ = false;
+}
+
+ScopedProcessFreeze::ScopedProcessFreeze(HANDLE hp) : hProc_(hp) {
+    if (hProc_) {
+        suspendTarget(GetProcessId(hProc_));
     }
 }
 
 ScopedProcessFreeze::ScopedProcessFreeze(HANDLE hp, DWORD pid, bool is64,
                                          const std::vector<std::pair<uintptr_t, size_t>>& guardRanges)
     : hProc_(hp) {
-    auto& api = runtime::Api();
-    if (!hProc_ || !api.pNtSuspend || !api.pNtResume) return;
+    if (!hProc_) return;
     for (int attempt = 0; attempt < 25; ++attempt) {
-        if (api.pNtSuspend(hProc_) != 0) return;
-        frozen_ = true;
+        if (!suspendTarget(pid)) return;
         if (pid == 0 || guardRanges.empty()) return;
 
         bool hitGuard = false;
-        HANDLE hSnap = runtime::DynCreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (hSnap != INVALID_HANDLE_VALUE) {
             THREADENTRY32 te{};
             te.dwSize = sizeof(te);
-            if (runtime::DynThread32First(hSnap, &te)) {
+            if (Thread32First(hSnap, &te)) {
                 do {
                     if (te.th32OwnerProcessID != pid) continue;
                     HANDLE ht = OpenThread(THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
@@ -140,36 +198,34 @@ ScopedProcessFreeze::ScopedProcessFreeze(HANDLE hp, DWORD pid, bool is64,
                         }
                     }
                     if (hitGuard) break;
-                } while (runtime::DynThread32Next(hSnap, &te));
+                } while (Thread32Next(hSnap, &te));
             }
             CloseHandle(hSnap);
         }
         if (!hitGuard) return;
-        api.pNtResume(hProc_);
-        frozen_ = false;
+        resumeTarget();
         Sleep(1);
     }
-    if (api.pNtSuspend(hProc_) == 0) frozen_ = true;
+    suspendTarget(pid);
 }
 
 ScopedProcessFreeze::~ScopedProcessFreeze() {
-    auto& api = runtime::Api();
-    if (frozen_ && api.pNtResume) api.pNtResume(hProc_);
+    resumeTarget();
 }
 
 uintptr_t GetWotbModuleBase(DWORD pid) {
-    HANDLE s = runtime::DynCreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (s == INVALID_HANDLE_VALUE) return 0;
     MODULEENTRY32W me{};
     me.dwSize = sizeof(me);
     uintptr_t b = 0;
-    if (runtime::DynModule32FirstW(s, &me)) {
+    if (Module32FirstW(s, &me)) {
         do {
             if (_wcsicmp(me.szModule, L"wotblitz.exe") == 0) {
                 b = reinterpret_cast<uintptr_t>(me.modBaseAddr);
                 break;
             }
-        } while (runtime::DynModule32NextW(s, &me));
+        } while (Module32NextW(s, &me));
     }
     CloseHandle(s);
     return b;
@@ -247,7 +303,7 @@ uint32_t ScanAob(const uint8_t* buf, size_t sz, uint32_t baseRva, const std::str
 
 bool ReadMem(HANDLE hp, uintptr_t addr, void* out, size_t len) {
     SIZE_T br = 0;
-    return runtime::DynReadProcessMemory(hp, reinterpret_cast<LPCVOID>(addr), out, len, &br) && br == len;
+    return ReadProcessMemory(hp, reinterpret_cast<LPCVOID>(addr), out, len, &br) && br == len;
 }
 
 bool PatchVerified(HANDLE hp, uintptr_t base, uint32_t rva, const void* data, size_t len, ModSessionState* sess) {
@@ -262,14 +318,14 @@ bool PatchVerified(HANDLE hp, uintptr_t base, uint32_t rva, const void* data, si
     if (sess) sess->recordOriginal(rva, cur);
 
     DWORD oldProt = 0;
-    if (!runtime::DynVirtualProtectEx(hp, reinterpret_cast<LPVOID>(base + rva), len, PAGE_EXECUTE_READWRITE, &oldProt)) {
+    if (!VirtualProtectEx(hp, reinterpret_cast<LPVOID>(base + rva), len, PAGE_READWRITE, &oldProt)) {
         return false;
     }
     SIZE_T bw = 0;
-    BOOL wr = runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(base + rva), data, len, &bw);
+    BOOL wr = WriteProcessMemory(hp, reinterpret_cast<LPVOID>(base + rva), data, len, &bw);
     FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(base + rva), len);
     DWORD dummy = 0;
-    runtime::DynVirtualProtectEx(hp, reinterpret_cast<LPVOID>(base + rva), len, oldProt, &dummy);
+    VirtualProtectEx(hp, reinterpret_cast<LPVOID>(base + rva), len, oldProt, &dummy);
 
     std::vector<uint8_t> ver(len);
     return wr && bw == len && ReadMem(hp, base + rva, ver.data(), len) && memcmp(ver.data(), data, len) == 0;
@@ -558,9 +614,13 @@ uint32_t ResolveLoopBByIat(const uint8_t* txt, size_t txtSz, uint32_t txtRva,
                 uintptr_t cand = baseAddr + txtRva + i + 5 + static_cast<intptr_t>(rel);
                 uint32_t mag = 0;
                 bool matched = false;
-                if (cand >= 0x80 && ReadMem(hp, cand - 0x80, &mag, 4) &&
-                    (mag == caveMagic || mag == kCaveMagicCrm64 || mag == kCaveMagicCrm63 ||
-                     mag == kCaveMagicCrm62 || mag == kCaveMagicCrm61 || mag == kCaveMagicCrm6)) {
+                if (cand >= kCaveCodeOffset && ReadMem(hp, cand - kCaveCodeOffset, &mag, 4) &&
+                    mag == caveMagic) {
+                    matched = true;
+                } else if (cand >= 0x80 && ReadMem(hp, cand - 0x80, &mag, 4) &&
+                           (mag == caveMagic || mag == kCaveMagicCrm65 || mag == kCaveMagicCrm64 ||
+                            mag == kCaveMagicCrm63 || mag == kCaveMagicCrm62 || mag == kCaveMagicCrm61 ||
+                            mag == kCaveMagicCrm6)) {
                     matched = true;
                 } else if (cand >= 0x60 && ReadMem(hp, cand - 0x60, &mag, 4) &&
                            (mag == caveMagic || mag == kCaveMagicCrm5 || mag == kCaveMagicV24 || mag == kCaveMagicCrm4)) {

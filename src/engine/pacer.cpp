@@ -13,12 +13,12 @@ namespace cr1m {
 namespace {
 
 uintptr_t ResolveRemoteExport(HANDLE hp, DWORD pid, bool is64, const wchar_t* dllBaseName, const char* fnName) {
-    HANDLE hSnap = runtime::DynCreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (hSnap == INVALID_HANDLE_VALUE) return 0;
     MODULEENTRY32W me{};
     me.dwSize = sizeof(me);
     uintptr_t modBase = 0;
-    if (runtime::DynModule32FirstW(hSnap, &me)) {
+    if (Module32FirstW(hSnap, &me)) {
         do {
             if (_wcsicmp(me.szModule, dllBaseName) == 0) {
                 uintptr_t cand = reinterpret_cast<uintptr_t>(me.modBaseAddr);
@@ -36,7 +36,7 @@ uintptr_t ResolveRemoteExport(HANDLE hp, DWORD pid, bool is64, const wchar_t* dl
                     }
                 }
             }
-        } while (runtime::DynModule32NextW(hSnap, &me));
+        } while (Module32NextW(hSnap, &me));
     }
     CloseHandle(hSnap);
     if (!modBase) return 0;
@@ -121,7 +121,7 @@ std::vector<uint8_t> BuildX64Cave(uint32_t targetFps, uint64_t ticksPerFrame,
     const uint32_t magic = proof.deriveCaveMagic();
     if (magic == 0) return {};
 
-    CaveBuilder c(1024);
+    CaveBuilder c(0x1400);
     c.u32(magic); c.u32(targetFps);
     c.u64(ticksPerFrame); c.u64(tb.spinMargin);
     c.u64(0);
@@ -132,7 +132,7 @@ std::vector<uint8_t> BuildX64Cave(uint32_t targetFps, uint64_t ticksPerFrame,
     c.u32(0); c.u32(0);
     c.u32(0); c.u32(0);
     c.u64(0); c.u64(tb.maxGuardTicks ? tb.maxGuardTicks : 500000ULL);
-    c.padTo(0x80);
+    c.padZeroTo(kCaveCodeOffset);
 
     c.bytes({0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x8B, 0xD9});
     c.bytes({0x48, 0x8B, 0x35}); c.rip32(0x08);
@@ -224,8 +224,8 @@ std::vector<uint8_t> BuildX64Cave(uint32_t targetFps, uint64_t ticksPerFrame,
     size_t lb_jmp_d = c.jmp32();
     c.patch32(lb_jmp_d, lb_done);
 
-    if (c.pos() > 0x400) return {};
-    c.padTo(0x400);
+    if (c.pos() > kCaveCodeOffset + 0x400) return {};
+    c.padTo(kCaveCodeOffset + 0x400);
     return c.buf;
 }
 
@@ -237,7 +237,8 @@ std::vector<uint8_t> BuildX86Cave(uint32_t caveBase32, uint32_t targetFps, uint6
     const uint32_t magic = proof.deriveCaveMagic();
     if (magic == 0) return {};
 
-    CaveBuilder c(2100);
+    CaveBuilder c(0x1820);
+    uint32_t aTargetFps  = caveBase32 + 0x04;
     uint32_t aTicksLo    = caveBase32 + 0x08, aTicksHi    = caveBase32 + 0x0C;
     uint32_t aMarginLo   = caveBase32 + 0x10;
     uint32_t aQpcPtr     = caveBase32 + 0x20, aSlpPtr     = caveBase32 + 0x28;
@@ -262,7 +263,7 @@ std::vector<uint8_t> BuildX86Cave(uint32_t caveBase32, uint32_t targetFps, uint6
     c.u32(0); c.u32(0);
     c.u32(0); c.u32(0);
     c.u64(0); c.u64(tb.maxGuardTicks ? tb.maxGuardTicks : 500000ULL);
-    c.padTo(0x80);
+    c.padZeroTo(kCaveCodeOffset);
 
     c.bytes({0x53, 0x56, 0x57, 0x55, 0x83, 0xEC, 0x20});
     c.bytes({0x8B, 0x44, 0x24, 0x34, 0x89, 0x44, 0x24, 0x18});
@@ -375,9 +376,10 @@ std::vector<uint8_t> BuildX86Cave(uint32_t caveBase32, uint32_t targetFps, uint6
     size_t lb_jmp_d = c.jmp32();
     c.patch32(lb_jmp_d, lb_done);
 
-    if (c.pos() > 0x800) return {};
-    c.padTo(0x800);
-    c.u8(0xBF); c.u32(targetFps);
+    if (c.pos() > kCaveSwitchOffset) return {};
+    c.padTo(kCaveSwitchOffset);
+    // Load targetFps dynamically from Page 0 (RW) so Page 1 stays permanently RX on re-attach
+    c.bytes({0x8B, 0x3D}); c.u32(aTargetFps);
     uint32_t jmpNext = caveBase32 + static_cast<uint32_t>(c.pos()) + 5;
     c.u8(0xE9); c.u32(switchJoinVa - jmpNext);
     return c.buf;
@@ -392,8 +394,8 @@ uintptr_t AllocNearModule(HANDLE hp, uintptr_t targetAddr, SIZE_T size) {
         if (mbi.State == MEM_FREE && mbi.RegionSize >= 0x10000) {
             uintptr_t tryAddr = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + 0xFFFFULL) & ~0xFFFFULL;
             if (tryAddr + size <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) {
-                LPVOID p = runtime::DynVirtualAllocEx(hp, reinterpret_cast<LPVOID>(tryAddr), size,
-                                                      MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                LPVOID p = VirtualAllocEx(hp, reinterpret_cast<LPVOID>(tryAddr), size,
+                                          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
                 if (p) return reinterpret_cast<uintptr_t>(p);
             }
         }

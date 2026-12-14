@@ -280,6 +280,10 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     if (rPrecacheCamo1) guardRanges.push_back({ base + rPrecacheCamo1, 5 });
     if (rPrecacheCamo2) guardRanges.push_back({ base + rPrecacheCamo2, 5 });
     ScopedProcessFreeze freeze(hp, targetPid, true, guardRanges);
+    if (!freeze.isFrozen()) {
+        ++report.failCount;
+        return false;
+    }
     uint8_t fpsB[4];
     memcpy(fpsB, &targetFps, 4);
 
@@ -460,10 +464,12 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
             int32_t rel = *reinterpret_cast<int32_t*>(curCall + 1);
             uintptr_t cand = base + rLoopB + 5 + static_cast<int64_t>(rel);
             uint32_t mag = 0;
-            if (cand >= 0x80 && ReadMem(hp, cand - 0x80, &mag, 4)) {
-                if (mag == caveMagic) existingCave = cand - 0x80;
-                else if (mag == kCaveMagicCrm64 || mag == kCaveMagicCrm63 || mag == kCaveMagicCrm62 ||
-                         mag == kCaveMagicCrm61 || mag == kCaveMagicCrm6) {
+            if (cand >= kCaveCodeOffset && ReadMem(hp, cand - kCaveCodeOffset, &mag, 4) && mag == caveMagic) {
+                existingCave = cand - kCaveCodeOffset;
+            }
+            if (!existingCave && cand >= 0x80 && ReadMem(hp, cand - 0x80, &mag, 4)) {
+                if (mag == kCaveMagicCrm65 || mag == kCaveMagicCrm64 || mag == kCaveMagicCrm63 ||
+                    mag == kCaveMagicCrm62 || mag == kCaveMagicCrm61 || mag == kCaveMagicCrm6) {
                     legacyCave = cand - 0x80;
                     legacyIsCrm6 = true;
                 }
@@ -478,43 +484,47 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         if (existingCave) {
             uint32_t newFps = targetFps;
             SIZE_T bw = 0;
-            runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x04), &newFps, 4, &bw);
-            runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x08), &ticks, 8, &bw);
-            runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x50), &initLeaseQpc, 8, &bw);
+            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x04), &newFps, 4, &bw);
+            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x08), &ticks, 8, &bw);
+            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x50), &initLeaseQpc, 8, &bw);
             uint64_t curH = 0;
             if (ReadMem(hp, existingCave + 0x58, &curH, 8)) {
                 if (forceSpin && curH != 0) {
                     uint64_t z = 0;
-                    runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &z, 8, &bw);
+                    WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &z, 8, &bw);
                 } else if (!forceSpin && curH == 0) {
                     uint64_t newH = CreateHighResRemoteTimer(hp);
-                    if (newH) runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &newH, 8, &bw);
+                    if (newH) WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &newH, 8, &bw);
                 }
             }
-            FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(existingCave), 0x80);
             if (sess) sess->caveBase = existingCave;
             ++report.okCount;
             report.pacerOk = true;
         } else if (legacyCave || (curCall[0] == 0xFF && curCall[1] == 0x15)) {
-            uintptr_t caveBase = AllocNearModule(hp, base + rLoopB, 4096);
+            uintptr_t caveBase = AllocNearModule(hp, base + rLoopB, kCaveTotalSize);
             if (!caveBase) {
                 ++report.failCount;
             } else {
                 Crm6TimerBindings tb = PrepareCrm6Timers(hp, targetPid, true, static_cast<uint64_t>(qf.QuadPart), forceSpin);
                 auto cave = BuildX64Cave(targetFps, ticks, base + iat.pQpcRva, base + iat.pSleepRva, tb, 0u, proof);
-                if (cave.size() < 0x400) {
+                if (cave.size() < kCaveCodeOffset + 0x400) {
+                    VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
                     ++report.failCount;
                 } else {
                     memcpy(cave.data() + 0x50, &initLeaseQpc, 8);
                     SIZE_T bw = 0;
-                    if (!runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(caveBase), cave.data(), cave.size(), &bw) ||
-                        bw != cave.size()) {
+                    DWORD oldCodeProt = 0;
+                    if (!WriteProcessMemory(hp, reinterpret_cast<LPVOID>(caveBase), cave.data(), cave.size(), &bw) ||
+                        bw != cave.size() ||
+                        !VirtualProtectEx(hp, reinterpret_cast<LPVOID>(caveBase + kCaveCodeOffset), 0x1000, PAGE_EXECUTE_READ, &oldCodeProt)) {
+                        VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
                         ++report.failCount;
                     } else {
-                        FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(caveBase), cave.size());
+                        FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(caveBase + kCaveCodeOffset), 0x1000);
                         if (sess) sess->caveBase = caveBase;
-                        int64_t rel64 = static_cast<int64_t>(caveBase + 0x80) - static_cast<int64_t>(base + rLoopB + 5);
+                        int64_t rel64 = static_cast<int64_t>(caveBase + kCaveCodeOffset) - static_cast<int64_t>(base + rLoopB + 5);
                         if (rel64 < INT32_MIN || rel64 > INT32_MAX) {
+                            VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
                             ++report.failCount;
                         } else {
                             int32_t rel32 = static_cast<int32_t>(rel64);
@@ -523,10 +533,10 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
                             report.pacerOk = ApplyPatchLogged(hp, base, rLoopB, hook, 6, report, sess);
                             if (report.pacerOk && legacyCave) {
                                 uint64_t zeroTicks = 0;
-                                runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x08), &zeroTicks, 8, &bw);
+                                WriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x08), &zeroTicks, 8, &bw);
                                 if (legacyIsCrm6) {
                                     uint32_t zeroPres = 0;
-                                    runtime::DynWriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x60), &zeroPres, 4, &bw);
+                                    WriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x60), &zeroPres, 4, &bw);
                                 }
                             }
                         }

@@ -252,14 +252,14 @@ bool HttpsPostJson(const std::wstring& host, const std::wstring& path,
     outHttpCode = 0;
     outRespBody.clear();
 
-    HINTERNET hSess = WinHttpOpen(L"CR1M-Pro-Mod/2.4", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET hSess = WinHttpOpen(CR1M_USER_AGENT_W, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) {
-        hSess = WinHttpOpen(L"CR1M-Pro-Mod/2.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        hSess = WinHttpOpen(CR1M_USER_AGENT_W, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (!hSess) {
-        hSess = WinHttpOpen(L"CR1M-Pro-Mod/2.4", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        hSess = WinHttpOpen(CR1M_USER_AGENT_W, WINHTTP_ACCESS_TYPE_NO_PROXY,
                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (!hSess) return false;
@@ -321,14 +321,14 @@ bool HttpsGetText(const std::wstring& host, const std::wstring& path,
     outHttpCode = 0;
     outRespBody.clear();
 
-    HINTERNET hSess = WinHttpOpen(L"CR1M-Pro-Mod/2.4", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET hSess = WinHttpOpen(CR1M_USER_AGENT_W, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) {
-        hSess = WinHttpOpen(L"CR1M-Pro-Mod/2.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        hSess = WinHttpOpen(CR1M_USER_AGENT_W, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (!hSess) {
-        hSess = WinHttpOpen(L"CR1M-Pro-Mod/2.4", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        hSess = WinHttpOpen(CR1M_USER_AGENT_W, WINHTTP_ACCESS_TYPE_NO_PROXY,
                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (!hSess) return false;
@@ -389,14 +389,14 @@ bool HttpsGetBytes(const std::wstring& host, const std::wstring& path,
     outHttpCode = 0;
     outBody.clear();
 
-    HINTERNET hSess = WinHttpOpen(L"CR1M-Pro-Mod/2.4", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET hSess = WinHttpOpen(CR1M_USER_AGENT_W, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) {
-        hSess = WinHttpOpen(L"CR1M-Pro-Mod/2.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        hSess = WinHttpOpen(CR1M_USER_AGENT_W, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (!hSess) {
-        hSess = WinHttpOpen(L"CR1M-Pro-Mod/2.4", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        hSess = WinHttpOpen(CR1M_USER_AGENT_W, WINHTTP_ACCESS_TYPE_NO_PROXY,
                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (!hSess) return false;
@@ -480,8 +480,8 @@ DWORD WINAPI AsyncOtaWorkerProc(LPVOID) {
 
 std::wstring GetCurrentExePathW() {
     wchar_t buf[MAX_PATH * 2]{};
-    DWORD n = GetModuleFileNameW(NULL, buf, static_cast<DWORD>(_countof(buf)));
-    if (n == 0 || n >= _countof(buf)) return L"";
+    DWORD n = GetModuleFileNameW(NULL, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+    if (n == 0 || n >= static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]))) return L"";
     return std::wstring(buf, n);
 }
 
@@ -1117,13 +1117,24 @@ std::optional<AuthProof> EnsureAuthOrTrial(bool nonInteractive, AuthSession& out
         if (wasRevoked) return std::nullopt;
     }
 
-    bool clockTampered = false;
-    bool spoofBlocked = false;
-    TrialPayload tp = LoadAndReconcileTrial(hb, clockTampered, spoofBlocked);
-    bool trialBlocked = clockTampered || spoofBlocked;
-    uint64_t remaining = (tp.flags & 1u) || tp.usedSeconds >= TRIAL_BUDGET_SECONDS
-        ? 0
-        : (TRIAL_BUDGET_SECONDS - tp.usedSeconds);
+    bool spoofBlocked = hb.spoof.hasTrialBlockFlag();
+    ServerTrialStatus srvTrial = QueryServerTrialStart(hb);
+    uint64_t localUsed = LoadLocalTrialUsedSeconds(hb.physTrialId);
+    uint64_t mergedUsed = std::max(srvTrial.usedSeconds, localUsed);
+    if (mergedUsed > TRIAL_BUDGET_SECONDS) mergedUsed = TRIAL_BUDGET_SECONDS;
+    if (srvTrial.networkOk && localUsed > srvTrial.usedSeconds) {
+        SyncServerTrialUsage(hb, mergedUsed);
+    }
+    if (srvTrial.networkOk) {
+        SaveLocalTrialUsedSeconds(hb.physTrialId, mergedUsed);
+    }
+
+    uint64_t sysWall = GetUnixUtcSeconds();
+    bool trialOffline = !srvTrial.networkOk;
+    bool trialBlocked = spoofBlocked || trialOffline;
+    uint64_t remaining = (srvTrial.expired || mergedUsed >= TRIAL_BUDGET_SECONDS)
+        ? 0ULL
+        : (TRIAL_BUDGET_SECONDS - mergedUsed);
 
     if (remaining > 0 && !trialBlocked) {
         SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
@@ -1184,17 +1195,31 @@ std::optional<AuthProof> EnsureAuthOrTrial(bool nonInteractive, AuthSession& out
         auto trialProof = ActivateTrialTokenFromPub();
         if (!trialProof) return std::nullopt;
         outAuth.trialActive = true;
-        outAuth.trialUsedSec = tp.usedSeconds;
+        outAuth.trialUsedSec = mergedUsed;
         outAuth.trialRemainingSec = remaining;
-        outAuth.maxWallSec = tp.maxWallSec;
-        outAuth.firstWallSec = tp.firstWallSec;
+        outAuth.maxWallSec = sysWall;
+        outAuth.firstWallSec = sysWall;
         return trialProof;
     }
 
     SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-    if (clockTampered) {
-        ConPrint(TR("\n  [!] TEST DRIVE BLOCKED (TIME TAMPER DETECTED) - LICENSE ACTIVATION REQUIRED\n",
-                    "\n  [!] \xD0\xA2\xD0\x95\xD0\xA1\xD0\xA2-\xD0\x94\xD0\xA0\xD0\x90\xD0\x99\xD0\x92 \xD0\x97\xD0\x90\xD0\x91\xD0\x9B\xD0\x9E\xD0\x9A\xD0\x98\xD0\xA0\xD0\x9E\xD0\x92\xD0\x90\xD0\x9D (\xD0\x9F\xD0\x9E\xD0\x94\xD0\x9C\xD0\x95\xD0\x9D\xD0\x90 \xD0\x92\xD0\xA0\xD0\x95\xD0\x9C\xD0\x95\xD0\x9D\xD0\x98) \xE2\x80\x94 \xD0\xA2\xD0\xA0\xD0\x95\xD0\x91\xD0\xA3\xD0\x95\xD0\xA2\xD0\xA1\xD0\xAF \xD0\x9B\xD0\x98\xD0\xA6\xD0\x95\xD0\x9D\xD0\x97\xD0\x98\xD0\xAF\n"));
+    if (trialOffline) {
+        if (srvTrial.httpCode == 429) {
+            ConPrint(TR("\n  [!] TOO MANY TRIAL REQUESTS FROM THIS NETWORK - PLEASE WAIT 1 MINUTE\n",
+                        "\n  [!] \xD0\xA1\xD0\x9B\xD0\x98\xD0\xA8\xD0\x9A\xD0\x9E\xD0\x9C \xD0\x9C\xD0\x9D\xD0\x9E\xD0\x93\xD0\x9E \xD0\x97\xD0\x90\xD0\x9F\xD0\xA0\xD0\x9E\xD0\xA1\xD0\x9E\xD0\x92 \xD0\xA2\xD0\x95\xD0\xA1\xD0\xA2-\xD0\x94\xD0\xA0\xD0\x90\xD0\x99\xD0\x92\xD0\x90 \xE2\x80\x94 \xD0\x9F\xD0\x9E\xD0\x94\xD0\x9E\xD0\x96\xD0\x94\xD0\x98\xD0\xA2\xD0\x95 1 \xD0\x9C\xD0\x98\xD0\x9D\xD0\xA3\xD0\xA2\xD0\xA3\n"));
+            ConPrint(TR("      Wait a moment and retry, or paste your license key below.\n",
+                        "      \xD0\x9F\xD0\xBE\xD0\xB4\xD0\xBE\xD0\xB6\xD0\xB4\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xBC\xD0\xB8\xD0\xBD\xD1\x83\xD1\x82\xD1\x83 \xD0\xB8 \xD0\xBF\xD0\xBE\xD0\xB2\xD1\x82\xD0\xBE\xD1\x80\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBD\xD0\xB8\xD0\xB6\xD0\xB5.\n"));
+        } else if (srvTrial.httpCode >= 500) {
+            ConPrint(TR("\n  [!] TRIAL SERVER TEMPORARILY UNAVAILABLE - PLEASE TRY AGAIN IN A MOMENT\n",
+                        "\n  [!] \xD0\xA1\xD0\x95\xD0\xA0\xD0\x92\xD0\x95\xD0\xA0 \xD0\xA2\xD0\x95\xD0\xA1\xD0\xA2-\xD0\x94\xD0\xA0\xD0\x90\xD0\x99\xD0\x92\xD0\x90 \xD0\x92\xD0\xA0\xD0\x95\xD0\x9C\xD0\x95\xD0\x9D\xD0\x9D\xD0\x9E \xD0\x9D\xD0\x95\xD0\x94\xD0\x9E\xD0\xA1\xD0\xA2\xD0\xA3\xD0\x9F\xD0\x95\xD0\x9D \xE2\x80\x94 \xD0\x9F\xD0\x9E\xD0\x92\xD0\xA2\xD0\x9E\xD0\xA0\xD0\x98\xD0\xA2\xD0\x95 \xD0\x9F\xD0\x9E\xD0\x97\xD0\x96\xD0\x95\n"));
+            ConPrint(TR("      Please retry in a few seconds, or paste your license key below.\n",
+                        "      \xD0\x9F\xD0\xBE\xD0\xBF\xD1\x80\xD0\xBE\xD0\xB1\xD1\x83\xD0\xB9\xD1\x82\xD0\xB5 \xD1\x87\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7 \xD0\xBD\xD0\xB5\xD1\x81\xD0\xBA\xD0\xBE\xD0\xBB\xD1\x8C\xD0\xBA\xD0\xBE \xD1\x81\xD0\xB5\xD0\xBA\xD1\x83\xD0\xBD\xD0\xB4 \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBD\xD0\xB8\xD0\xB6\xD0\xB5.\n"));
+        } else {
+            ConPrint(TR("\n  [!] INTERNET CONNECTION REQUIRED TO START FREE TEST DRIVE\n",
+                        "\n  [!] \xD0\x94\xD0\x9B\xD0\xAF \xD0\x97\xD0\x90\xD0\x9F\xD0\xA3\xD0\xA1\xD0\x9A\xD0\x90 \xD0\x91\xD0\x95\xD0\xA1\xD0\x9F\xD0\x9B\xD0\x90\xD0\xA2\xD0\x9D\xD0\x9E\xD0\x93\xD0\x9E \xD0\xA2\xD0\x95\xD0\xA1\xD0\xA2-\xD0\x94\xD0\xA0\xD0\x90\xD0\x99\xD0\x92\xD0\x90 \xD0\x9D\xD0\xA3\xD0\x96\xD0\x95\xD0\x9D \xD0\x98\xD0\x9D\xD0\xA2\xD0\x95\xD0\xA0\xD0\x9D\xD0\x95\xD0\xA2\n"));
+            ConPrint(TR("      Connect to the internet (cr1m.net) to verify your 15-minute trial, or paste your license key below.\n",
+                        "      \xD0\x9F\xD0\xBE\xD0\xB4\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB8\xD1\x82\xD0\xB5\xD1\x81\xD1\x8C \xD0\xBA \xD0\xB8\xD0\xBD\xD1\x82\xD0\xB5\xD1\x80\xD0\xBD\xD0\xB5\xD1\x82\xD1\x83 (cr1m.net) \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x82\xD0\xB5\xD1\x81\xD1\x82-\xD0\xB4\xD1\x80\xD0\xB0\xD0\xB9\xD0\xB2\xD0\xB0 \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBD\xD0\xB8\xD0\xB6\xD0\xB5.\n"));
+        }
     } else if (spoofBlocked) {
         ConPrint(TR("\n  [!] TEST DRIVE BLOCKED (HWID SPOOFER / HARDWARE DRIFT DETECTED) - LICENSE ACTIVATION REQUIRED\n",
                     "\n  [!] \xD0\xA2\xD0\x95\xD0\xA1\xD0\xA2-\xD0\x94\xD0\xA0\xD0\x90\xD0\x99\xD0\x92 \xD0\x97\xD0\x90\xD0\x91\xD0\x9B\xD0\x9E\xD0\x9A\xD0\x98\xD0\xA0\xD0\x9E\xD0\x92\xD0\x90\xD0\x9D (\xD0\xA1\xD0\x9F\xD0\xA3\xD0\xA4\xD0\x95\xD0\xA0 / \xD0\x9F\xD0\x9E\xD0\x94\xD0\x9C\xD0\x95\xD0\x9D\xD0\x90 \xD0\x9E\xD0\x91\xD0\x9E\xD0\xA0\xD0\xA3\xD0\x94\xD0\x9E\xD0\x92\xD0\x90\xD0\x9D\xD0\x98\xD0\xAF) \xE2\x80\x94 \xD0\xA2\xD0\xA0\xD0\x95\xD0\x91\xD0\xA3\xD0\x95\xD0\xA2\xD0\xA1\xD0\xAF \xD0\x9B\xD0\x98\xD0\xA6\xD0\x95\xD0\x9D\xD0\x97\xD0\x98\xD0\xAF\n"));

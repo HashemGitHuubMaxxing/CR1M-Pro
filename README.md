@@ -45,6 +45,19 @@ CR1M Pro Mod modifies `wotblitz.exe` in memory at runtime to fix frame pacing, c
 
 ## Update Log
 
+### v2.6.0 (2026-12-14)
+- **100% Plain, Reproducible Public-Source Releases (`build_release.ps1`, `scripts/verify_plain_pe.ps1`, `.github/workflows/verify-release-build.yml`):**
+  - Official `CR1M Pro.exe` releases are now compiled directly from this public repository with **zero encryption, zero packers, and zero anti-debug code**.
+  - Added compile-time Windows resources (`resources/cr1m.rc`, `resources/cr1m.manifest`, `resources/cr1m_icon.ico`), Control Flow Guard (`-mguard=cf` / `--guard-cf`), ASLR/DEP/High-Entropy VA, deterministic PE CheckSum sealing, matching `OriginalFilename = "CR1M Pro.exe"`, and deterministic ZIP timestamps.
+  - Published `build_release.ps1` and a public GitHub Actions verification workflow so anyone can verify bit-for-bit that the official `SHA-256` on `https://cr1m.net` was built directly from the tagged public source commit (with zero binaries uploaded to GitHub).
+- **Strict W^X 2-Page `CM66` Frame Pacer & Zero `RWX` Allocations (`src/engine/pacer.cpp`, `src/engine/aob.cpp`, `src/engine/patcher_*.cpp`):**
+  - Upgraded the hybrid WaitableTimer + PAUSE frame pacer cave (`CM66`) to a strict 2-page W^X layout: Page 0 (`0x0000`, `PAGE_READWRITE`) stores mutable frame counters, target FPS, and trial lease; Page 1 (`0x1000`, `PAGE_EXECUTE_READ`) holds immutable executable code (including a dynamic `x86` `SwitchT` trampoline reading target FPS from Page 0).
+  - Replaced transient `PAGE_EXECUTE_READWRITE` transitions during frozen `.text` patching/rollback with `PAGE_READWRITE` -> `oldProt`, eliminating all `RWX` memory protections across the entire binary while maintaining seamless live upgrades from legacy `CM65`/`CM64`/`CRM5` caves.
+- **Minimal Clean Footprint & Server-Backed Free Test Drive (`src/auth/trial.cpp`, `src/auth/hwid.cpp`, `src/core/util.cpp`, `src/platform/vrr.cpp`):**
+  - Moved 15-minute Free Test Drive tracking to lightweight `POST https://cr1m.net/api/trial/start` and `/api/trial/sync` calls keyed strictly by a one-way `SHA-256` hardware hash, plus a single normal visible `%APPDATA%\CR1M_Pro_Mod\trial.state` file.
+  - Removed all `Software\Classes\CLSID` registry writes, all hidden files outside `%APPDATA%\CR1M_Pro_Mod\`, raw `\\.\PhysicalDrive0` access, hypervisor/VM detection probes, zero-fill log shredding, and `www.microsoft.com` requests while preserving 100% offline compatibility with all existing paid `CR1M-V2` licenses.
+  - Hardened AMD ADLX / NVIDIA NVAPI driver DLL loading with `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
+
 ### v2.5.0 (2026-12-10)
 - **CRM6.5 Hybrid High-Resolution WaitableTimer + PAUSE LoopB Pacer (`src/engine/pacer.cpp`):**
   - Replaced pure spin-waiting with a hybrid kernel `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + `1.4 ms` `QPC + PAUSE` spin-tail cave (`CM65`, `0x80`-byte header) that achieves sub-millisecond frame-time consistency even under `NORMAL_PRIORITY_CLASS` contention while drastically reducing CPU spin heat and preventing DWM/render-thread starvation.
@@ -76,18 +89,21 @@ CR1M Pro Mod modifies `wotblitz.exe` in memory at runtime to fix frame pacing, c
 
 ## Transparency, Network Activity & Antivirus Disclosure
 
-- **Exact Network Activity (2 HTTPS hosts only, zero telemetry or analytics):**
-  1. `https://cr1m.net` (`POST /api/license/activate`, `POST /api/license/status`, `GET /api/client/release`, optional `GET /api/client/sigs`, and user confirmed official executable download under `/releases/`): license activation, signed fail open revocation checks, RSA 2048 signed OTA release discovery and binary download (only when the user explicitly presses `U`), and RSA 2048 signed signature hotfix manifests (queried only if a local signature misses after a game update) in `src/auth/license.cpp`.
-  2. `https://www.microsoft.com` (`HEAD /` header `Date` read only): UTC clock tamper verification during the 15 minute Free Test Drive in `src/auth/trial.cpp`.
-  - Zero background services, zero scheduled tasks, zero crash telemetry, and zero file or account uploads.
-- **Why Antivirus Heuristics May Flag This Mod:**
-  - `NtSuspendProcess` / `VirtualAllocEx` / `WriteProcessMemory` (`src/core/win_runtime.cpp`, `src/engine/aob.cpp`, `src/engine/pacer.cpp`): used strictly to pause `wotblitz.exe` for ~1 ms, write verified byte patches, and allocate the 4 KB QPC frame pacer cave.
-  - `GetSystemFirmwareTable` / `DeviceIoControl` (`src/auth/hwid.cpp`): read only SMBIOS and disk serial queries used strictly to compute a local SHA256 hardware fingerprint for license binding and spoofer warnings.
-  - `WinHttpReadData` / `MoveFileExW` / `CreateProcessW` (`src/auth/license.cpp`): used strictly when the user explicitly presses `U` to install an RSA 2048 and Windows CNG SHA 256 verified update in place from `https://cr1m.net` (zero `cmd.exe`, `powershell.exe`, or batch scripts).
-- **Windows Registry & Local State (Zero Startup or COM Persistence):**
-  - Performance tuning writes `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` (`GpuPreference=2` and `VRROptimizeEnable=1`; `SwapEffectUpgradeEnable` is written **only** on AMD Windows 11 22H2+ and never modified on NVIDIA GPUs — **MPO / `OverlayTestMode` is never read or modified**), writes `HKCU\System\GameConfigStore` (`GameDVR`), reads primary monitor EDID bytes read only from `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\...\Device Parameters\EDID` (`src/platform/vrr.cpp`) to detect hardware VRR capability, and stores user config, language, signed signature cache, and license cache in `%APPDATA%\CR1M_Pro_Mod\`.
-  - User confirmed OTA updates write a temporary `.new` file and rename the prior binary to `.old` next to the executable during atomic swap; the relaunched binary automatically deletes `.old` on startup.
-  - During the 15 minute Free Test Drive, `src/auth/trial.cpp` stores a 76 byte encrypted binary countdown record (`ConfigData` under a dedicated `CLSID` key plus hidden local cache files) solely to track trial elapsed time. **No `InprocServer32`, COM server, DLL hook, Run key, or startup persistence is ever created.**
+- **Exact Network Activity (1 HTTPS host only — `https://cr1m.net`, zero telemetry or analytics):**
+  - `POST /api/license/activate`: first-time license binding using a one-way `SHA-256` hardware hash (`src/auth/license.cpp`).
+  - `POST /api/license/status`: lightweight fail-open RSA-2048 signed revocation check when online (offline launches work cleanly without internet).
+  - `POST /api/trial/start` and `POST /api/trial/sync`: 15-minute Free Test Drive remaining-time check and periodic/exit monotonic sync keyed strictly by one-way `SHA-256` hardware hash (`src/auth/trial.cpp`). Paid licenses never call trial endpoints.
+  - `GET /api/client/release` (disabled with `--no-ota`) and user-confirmed `/releases/*.exe` download: RSA-2048 signed OTA update discovery and binary download only when the user explicitly presses `U` + `ENTER`.
+  - `GET /api/client/sigs`: RSA-2048 signed signature hotfix rules (queried only if a local game update shifts an AOB signature).
+  - Zero third-party hosts, zero background services, zero scheduled tasks, zero crash telemetry, and zero account/file uploads.
+- **Why Antivirus Heuristics May Scrutinize External Game Optimizers:**
+  - `OpenProcess` / `NtSuspendProcess` / `VirtualAllocEx` (`PAGE_READWRITE` -> `PAGE_EXECUTE_READ`, strict W^X, zero `RWX`) / `WriteProcessMemory` (`src/engine/aob.cpp`, `src/engine/pacer.cpp`, `src/engine/patcher_*.cpp`): used strictly to pause `wotblitz.exe` for ~1 ms, apply verified engine fixes, and place the 2-page W^X frame-pacer cave.
+  - `GetSystemFirmwareTable('RSMB')` (`src/auth/hwid.cpp`): read-only SMBIOS query used strictly to compute a local one-way `SHA-256` hardware fingerprint for license binding.
+  - `WinHttpReadData` / `MoveFileExW` / `CreateProcessW` (`src/auth/license.cpp`): used strictly when the user explicitly presses `U` to install an RSA-2048 and Windows CNG `SHA-256` verified update in place from `https://cr1m.net` (zero `cmd.exe`, `powershell.exe`, or batch scripts).
+- **Windows Registry & Local State (Zero Startup, Zero `CLSID`, Zero Hidden Files):**
+  - Performance tuning writes `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` (`GpuPreference=2` and `VRROptimizeEnable=1`; `SwapEffectUpgradeEnable` is written **only** on AMD Windows 11 22H2+ and never modified on NVIDIA GPUs — **MPO / `OverlayTestMode` is never read or modified**), writes `HKCU\System\GameConfigStore` (`GameDVR`), reads primary monitor EDID bytes read-only from `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\...\Device Parameters\EDID` (`src/platform/vrr.cpp`), and uses `HKCU\Software\CR1MPro` only if a revoked license tombstone is received.
+  - Local app files live **strictly** inside `%APPDATA%\CR1M_Pro_Mod\` (`license.key`, `language.cfg`, `trial.state`, signed signature cache) — zero hidden attributes, zero `CLSID` keys, zero `%ProgramData%` or `%PUBLIC%` writes, and zero startup persistence.
+  - User-confirmed OTA updates write a temporary `.new` file and rename the prior binary to `.old` next to the executable during atomic swap; the relaunched binary automatically deletes `.old` on startup.
 - **EULA Notice:** Although CR1M Pro Mod is strictly performance and bugfix oriented with zero cheat features, modifying game memory at runtime may conflict with Wargaming's EULA. Use at your own discretion.
 
 ---
@@ -102,7 +118,7 @@ include/cr1m/
   util.hpp           # UTF8/UTF16, JSON, atomic file I/O, hex & constant time helpers
   i18n.hpp           # Auto detected EN/RU console localization
   config.hpp         # config.txt parser
-  hwid.hpp           # Silicon fingerprint (CPUID/SMBIOS/DXGI/disk) & spoofer audit
+  hwid.hpp           # Silicon fingerprint (CPUID/SMBIOS/DXGI) & spoofer audit
   auth.hpp           # RSA 2048 receipt, status, hotfix manifest & signed OTA updater
   trial.hpp          # 15 minute Free Test Drive & live rollback watchdog
   vrr.hpp            # Primary EDID VRR parser, GPU topology, DXGI/ADLX/NVAPI & GPU apps
@@ -121,9 +137,14 @@ src/
 
 ---
 
-## Official Builds & Licensing
+## Official Reproducible Builds & Licensing
 
-- **Platform:** Windows 10/11 x64, written in C++20 for `x86_64` MinGW w64 Clang.
-- **No precompiled executables or build scripts are provided in this repository.** Official ready to run releases are distributed exclusively via **[https://cr1m.net](https://cr1m.net)**.
+- **Platform:** Windows 10/11 x64, written in C++20 (`llvm-mingw-20261117-ucrt-x86_64`, Clang 23.1.6; also supports MSVC x64).
+- **Verify Official Builds Yourself:** Official prebuilt binaries are distributed exclusively via **[https://cr1m.net](https://cr1m.net)** (zero binaries are hosted on GitHub). To reproduce the official `SHA-256` locally on your own Windows PC for personal audit under License Section 1(b):
+  ```powershell
+  winget install --id MartinStorsjo.LLVM-MinGW.UCRT --version 20261117 --exact
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1
+  ```
+  Every release tag also runs `.github/workflows/verify-release-build.yml` on Microsoft-hosted `windows-latest` runners, printing the exact matching `SHA-256` publicly in the GitHub Actions build summary without uploading binaries.
 - **License:** Governed by the **[CR1M Source Available License v1.0](LICENSE)**. You may inspect, audit, and compile this source code strictly for personal noncommercial use on your own PC. **Redistributing compiled binaries, modified builds, or forks (free or paid) is strictly prohibited.**
-- **Read Only Source Mirror & Support:** This repository is a read only source transparency mirror and does not accept unsolicited pull requests. For bug reports, security disclosures, or licensing questions, contact **[support@cr1m.net](mailto:support@cr1m.net)** (see [SECURITY.md](SECURITY.md)).
+- **Read-Only Source Mirror & Support:** This repository is a read-only source transparency mirror and does not accept unsolicited pull requests. For bug reports, security disclosures, or licensing questions, contact **[support@cr1m.net](mailto:support@cr1m.net)** (see [SECURITY.md](SECURITY.md)).

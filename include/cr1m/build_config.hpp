@@ -4,15 +4,19 @@
 
 #pragma once
 
-#if !defined(_WIN64) || !defined(__x86_64__)
+#if !defined(_WIN64) || (!defined(__x86_64__) && !defined(_M_X64))
 #error "CR1M Pro Mod requires an x86_64 Windows target."
 #endif
 
-#if !defined(__clang__) || !defined(__MINGW64__)
-#error "CR1M Pro Mod requires the x86_64 MinGW-w64 Clang toolchain (x86_64-w64-windows-gnu)."
+#if !(defined(__clang__) && defined(__MINGW64__)) && !defined(_MSC_VER)
+#error "CR1M Pro Mod requires x86_64 MinGW-w64 Clang or MSVC (x64)."
 #endif
 
-#if __cplusplus < 202002L
+#if defined(_MSC_VER)
+#if !defined(_MSVC_LANG) || _MSVC_LANG < 202002L
+#error "CR1M Pro Mod requires C++20 (/std:c++20)."
+#endif
+#elif __cplusplus < 202002L
 #error "CR1M Pro Mod requires C++20 (-std=c++20)."
 #endif
 
@@ -31,6 +35,10 @@ static_assert(CR1M_BUILD_CHANNEL >= 1 && CR1M_BUILD_CHANNEL <= 3,
 #define _WIN32_WINNT 0x0A00
 #endif
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -42,14 +50,19 @@ static_assert(CR1M_BUILD_CHANNEL >= 1 && CR1M_BUILD_CHANNEL <= 3,
 #define CR1M_WIDE2(s) L##s
 #define CR1M_WIDE(s)  CR1M_WIDE2(s)
 
-#define CR1M_API_HOST   CR1M_STR(CR1M_API_HOST_RAW)
-#define CR1M_API_HOST_W CR1M_WIDE(CR1M_STR(CR1M_API_HOST_RAW))
+#define CR1M_API_HOST     CR1M_STR(CR1M_API_HOST_RAW)
+#define CR1M_API_HOST_W   CR1M_WIDE(CR1M_STR(CR1M_API_HOST_RAW))
+#define CR1M_USER_AGENT_W L"CR1M-Pro-Mod/2.6.0"
 
 static_assert(sizeof(CR1M_API_HOST) > 4,
               "CR1M_API_HOST_RAW must specify a valid hostname.");
 
 #ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
 #define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 
 namespace cr1m {
