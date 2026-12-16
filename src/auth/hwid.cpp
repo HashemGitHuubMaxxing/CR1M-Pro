@@ -12,6 +12,7 @@
 #include <cpuid.h>
 #endif
 #include <dxgi1_6.h>
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <iomanip>
@@ -42,6 +43,18 @@ void QueryCpuid(unsigned int leaf, unsigned int subleaf,
 std::string FormatCr1mHwidFromHash(const BYTE hash[32]) {
     std::string h = BytesToUpperHex(hash, 6);
     return "CR1M-" + h.substr(0, 4) + "-" + h.substr(4, 4) + "-" + h.substr(8, 4);
+}
+
+std::string HashDomainLowerHex(const std::string& prefix, const std::string& payload) {
+    if (payload.empty()) return "";
+    std::string mat = prefix + payload;
+    BYTE digest[32]{};
+    bool ok = ComputeSha256Bytes(mat.data(), mat.size(), digest);
+    WipeStr(mat);
+    if (!ok) return "";
+    std::string hex = BytesToLowerHex(digest, sizeof(digest));
+    SecureZeroMemory(digest, sizeof(digest));
+    return hex;
 }
 
 std::string ExtractSmbiosString(const std::vector<uint8_t>& buf, size_t strTableStart, uint8_t oneBasedIdx) {
@@ -91,11 +104,22 @@ bool IsKnownIgpuVendorDesc(UINT vendorId, uint64_t vramMb, const std::string& up
     return vramMb <= 1024;
 }
 
-std::string ReadGpuHardwareSig() {
+void EnumerateGpuHardwareSigs(std::string& outPrimarySig, std::vector<std::string>& outAllSigs) {
+    outPrimarySig.clear();
+    outAllSigs.clear();
+
     std::string bestDiscreteSig;
     uint64_t bestDiscreteVram = 0;
     std::string bestFallbackSig;
     uint64_t bestFallbackVram = 0;
+    std::vector<std::string> seen;
+
+    auto pushUnique = [&](const std::string& sig) {
+        if (sig.empty() || seen.size() >= 4) return;
+        if (std::find(seen.begin(), seen.end(), sig) == seen.end()) {
+            seen.push_back(sig);
+        }
+    };
 
     IDXGIFactory1* f1 = nullptr;
     if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&f1))) && f1) {
@@ -114,6 +138,7 @@ std::string ReadGpuHardwareSig() {
                    << std::setw(8) << d.SubSysId << ":"
                    << std::setw(2) << d.Revision;
                 std::string s = gs.str();
+                pushUnique(s);
                 if (!isIgpu && (bestDiscreteSig.empty() || vramMb > bestDiscreteVram ||
                                 (vramMb == bestDiscreteVram && s < bestDiscreteSig))) {
                     bestDiscreteVram = vramMb;
@@ -131,9 +156,23 @@ std::string ReadGpuHardwareSig() {
         }
         f1->Release();
     }
-    if (!bestDiscreteSig.empty()) return bestDiscreteSig;
-    if (!bestFallbackSig.empty()) return bestFallbackSig;
-    return "NO_DXGI_GPU";
+
+    if (!bestDiscreteSig.empty()) outPrimarySig = bestDiscreteSig;
+    else if (!bestFallbackSig.empty()) outPrimarySig = bestFallbackSig;
+    else outPrimarySig = "NO_DXGI_GPU";
+
+    // Order candidates: primary first, then other enumerated adapters, then NO_DXGI_GPU (capped at 4)
+    outAllSigs.push_back(outPrimarySig);
+    for (const auto& s : seen) {
+        if (outAllSigs.size() >= 4) break;
+        if (std::find(outAllSigs.begin(), outAllSigs.end(), s) == outAllSigs.end()) {
+            outAllSigs.push_back(s);
+        }
+    }
+    if (outAllSigs.size() < 4 &&
+        std::find(outAllSigs.begin(), outAllSigs.end(), "NO_DXGI_GPU") == outAllSigs.end()) {
+        outAllSigs.push_back("NO_DXGI_GPU");
+    }
 }
 
 void ReadCpuHardware(std::string& outCpuSig) {
@@ -186,18 +225,63 @@ std::string ReadRegBiosValue(const std::wstring& valName) {
 
 } // namespace
 
+bool IsGenericSmbiosToken(const std::string& raw) {
+    std::string s = ToUpperAscii(Trim(raw));
+    if (s.empty()) return true;
+    static const char* kPlaceholders[] = {
+        "TO BE FILLED BY O.E.M.",
+        "TO BE FILLED BY OEM",
+        "DEFAULT STRING",
+        "SYSTEM SERIAL NUMBER",
+        "SYSTEM PRODUCT NAME",
+        "SYSTEM MANUFACTURER",
+        "BASE BOARD SERIAL NUMBER",
+        "BASEBOARD SERIAL NUMBER",
+        "CHASSIS SERIAL NUMBER",
+        "NONE",
+        "N/A",
+        "NA",
+        "NULL",
+        "UNKNOWN",
+        "NOT SPECIFIED",
+        "NOT APPLICABLE",
+        "INVALID",
+        "OEM",
+        "123456789",
+        "1234567890",
+        "0123456789",
+        "MB-1234567890"
+    };
+    for (const char* p : kPlaceholders) {
+        if (s == p) return true;
+    }
+    bool allSame = true;
+    char first = s[0];
+    for (char c : s) {
+        if (c != first && c != '-' && c != ' ') {
+            allSame = false;
+            break;
+        }
+    }
+    if (allSame && (first == '0' || first == 'F' || first == 'X' || first == '?' || first == '*')) {
+        return true;
+    }
+    return false;
+}
+
 bool SpoofReport::hasTrialBlockFlag() const {
     return regVsSmbiosMismatch;
 }
 
 bool SpoofReport::hasPurchaseWarning() const {
-    return regVsSmbiosMismatch || badSmbiosUuid;
+    return regVsSmbiosMismatch || badSmbiosUuid || smbiosReadFailed;
 }
 
 std::string SpoofReport::summaryEn() const {
     std::vector<std::string> r;
     if (regVsSmbiosMismatch) r.push_back("Registry BIOS vs Raw SMBIOS mismatch");
     if (badSmbiosUuid)       r.push_back("Invalid/Zeroed/Synthetic SMBIOS System UUID");
+    if (smbiosReadFailed)    r.push_back("Could not read firmware SMBIOS table");
     std::string out;
     for (size_t i = 0; i < r.size(); ++i) {
         if (i) out += "; ";
@@ -210,6 +294,7 @@ std::string SpoofReport::summaryRu() const {
     std::vector<std::string> r;
     if (regVsSmbiosMismatch) r.push_back("\xD0\xA0\xD0\xB0\xD1\x81\xD1\x85\xD0\xBE\xD0\xB6\xD0\xB4\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD1\x80\xD0\xB5\xD0\xB5\xD1\x81\xD1\x82\xD1\x80\xD0\xB0 BIOS \xD0\xB8 SMBIOS");
     if (badSmbiosUuid)       r.push_back("\xD0\x9D\xD0\xB5\xD0\xBA\xD0\xBE\xD1\x80\xD1\x80\xD0\xB5\xD0\xBA\xD1\x82\xD0\xBD\xD1\x8B\xD0\xB9/\xD1\x84\xD0\xB8\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBD\xD1\x8B\xD0\xB9 SMBIOS UUID");
+    if (smbiosReadFailed)    r.push_back("\xD0\x9D\xD0\xB5 \xD1\x83\xD0\xB4\xD0\xB0\xD0\xBB\xD0\xBE\xD1\x81\xD1\x8C \xD0\xBF\xD1\x80\xD0\xBE\xD1\x87\xD0\xB8\xD1\x82\xD0\xB0\xD1\x82\xD1\x8C \xD1\x82\xD0\xB0\xD0\xB1\xD0\xBB\xD0\xB8\xD1\x86\xD1\x83 SMBIOS");
     std::string out;
     for (size_t i = 0; i < r.size(); ++i) {
         if (i) out += "; ";
@@ -220,10 +305,23 @@ std::string SpoofReport::summaryRu() const {
 
 SmbiosSnapshot ReadSmbiosSnapshot() {
     SmbiosSnapshot snap;
-    DWORD sz = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
-    if (sz < 16 || sz > 1024 * 1024) return snap;
-    std::vector<uint8_t> buf(sz);
-    if (GetSystemFirmwareTable('RSMB', 0, buf.data(), sz) != sz) return snap;
+    std::vector<uint8_t> buf;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        DWORD sz = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
+        if (sz >= 16 && sz <= 1024 * 1024) {
+            buf.assign(sz, 0);
+            if (GetSystemFirmwareTable('RSMB', 0, buf.data(), sz) == sz) {
+                snap.readOk = true;
+                break;
+            }
+            buf.clear();
+        }
+        if (attempt < 2) Sleep(50);
+    }
+    if (!snap.readOk || buf.size() < 16) {
+        snap.readOk = false;
+        return snap;
+    }
 
     size_t i = 8;
     while (i + 4 <= buf.size()) {
@@ -233,6 +331,7 @@ SmbiosSnapshot ReadSmbiosSnapshot() {
         size_t strStart = i + len;
 
         if (type == 1 && len >= 8) {
+            snap.hasType1  = true;
             snap.sysMfr    = ExtractSmbiosString(buf, strStart, buf[i + 4]);
             snap.sysProd   = ExtractSmbiosString(buf, strStart, buf[i + 5]);
             snap.sysSerial = ExtractSmbiosString(buf, strStart, buf[i + 7]);
@@ -252,6 +351,7 @@ SmbiosSnapshot ReadSmbiosSnapshot() {
                 snap.uuidHex       = BytesToUpperHex(&buf[i + 8], 16);
             }
         } else if (type == 2 && len >= 8) {
+            snap.hasType2    = true;
             snap.boardMfr    = ExtractSmbiosString(buf, strStart, buf[i + 4]);
             snap.boardProd   = ExtractSmbiosString(buf, strStart, buf[i + 5]);
             snap.boardSerial = ExtractSmbiosString(buf, strStart, buf[i + 7]);
@@ -264,13 +364,17 @@ SmbiosSnapshot ReadSmbiosSnapshot() {
         i = j + 2;
         if (type == 127) break;
     }
+
+    if (!snap.hasType1 && !snap.hasType2) {
+        snap.readOk = false;
+    }
     return snap;
 }
 
 HwidBundle ComputeHwidBundle() {
     HwidBundle hb;
 
-    // 1. Legacy V1 HWID
+    // 1. Legacy V1 HWID + Windows MachineGuid (used only for V1 compat, generic-SMBIOS fallback, and non-PII OS anchor)
     std::string guid;
     {
         HKEY hKey = NULL;
@@ -279,7 +383,7 @@ HwidBundle ComputeHwidBundle() {
             WCHAR buf[256]{};
             DWORD cb = sizeof(buf) - sizeof(WCHAR);
             if (RegQueryValueExW(hKey, L"MachineGuid", NULL, NULL, reinterpret_cast<LPBYTE>(buf), &cb) == ERROR_SUCCESS) {
-                guid = WideToUtf8(buf);
+                guid = Trim(WideToUtf8(buf));
             }
             RegCloseKey(hKey);
         }
@@ -301,11 +405,14 @@ HwidBundle ComputeHwidBundle() {
         SecureZeroMemory(h1, sizeof(h1));
     }
 
-    // 2. Physical Silicon Hardware Profile (V2 HWID + Trial Phys Anchor, 100% compatible with existing licenses)
+    // 2. Physical Silicon Hardware Profile (HWID V3 GPU-independent Core + Legacy V2 Multi-Adapter Bridge)
     std::string cpuSig;
     ReadCpuHardware(cpuSig);
 
     SmbiosSnapshot smbios = ReadSmbiosSnapshot();
+    if (!smbios.readOk) {
+        hb.spoof.smbiosReadFailed = true;
+    }
     if (smbios.uuidAllZero || smbios.uuidAllFF || smbios.uuidMalformed) {
         hb.spoof.badSmbiosUuid = true;
     }
@@ -317,19 +424,66 @@ HwidBundle ComputeHwidBundle() {
     std::string regSysProd   = ReadRegBiosValue(L"SystemProductName");
     std::string regBoardProd = ReadRegBiosValue(L"BaseBoardProduct");
     std::string regBoardMfr  = ReadRegBiosValue(L"BaseBoardManufacturer");
-    if (diffNonEmpty(regSysProd, smbios.sysProd) ||
-        diffNonEmpty(regBoardProd, smbios.boardProd) ||
-        diffNonEmpty(regBoardMfr, smbios.boardMfr)) {
+    if (smbios.readOk && (diffNonEmpty(regSysProd, smbios.sysProd) ||
+                          diffNonEmpty(regBoardProd, smbios.boardProd) ||
+                          diffNonEmpty(regBoardMfr, smbios.boardMfr))) {
         hb.spoof.regVsSmbiosMismatch = true;
     }
 
-    std::string gpuSig = ReadGpuHardwareSig();
-
-    // Exclude volatile BIOS version so motherboard BIOS updates never break V2 keys
+    // Exclude volatile BIOS version so motherboard BIOS updates never break keys
     std::string boardSig = ToUpperAscii(
         smbios.uuidHex + "|" + smbios.sysMfr + "|" + smbios.sysProd + "|" +
         smbios.boardMfr + "|" + smbios.boardProd + "|" + smbios.boardSerial
     );
+
+    // Normalized non-placeholder board identity for component-level self-healing anchors
+    auto normToken = [](const std::string& s) -> std::string {
+        return IsGenericSmbiosToken(s) ? std::string() : ToUpperAscii(Trim(s));
+    };
+    std::string normBoardSig =
+        normToken(smbios.sysMfr) + "|" + normToken(smbios.sysProd) + "|" +
+        normToken(smbios.boardMfr) + "|" + normToken(smbios.boardProd) + "|" +
+        normToken(smbios.boardSerial) + "|" + normToken(smbios.sysSerial);
+
+    bool hasValidUuid = smbios.readOk && smbios.uuidHex.size() == 32 &&
+                        !smbios.uuidAllZero && !smbios.uuidAllFF && !smbios.uuidMalformed;
+    bool hasUniqueSmbios = smbios.readOk &&
+                           (hasValidUuid ||
+                            !IsGenericSmbiosToken(smbios.boardSerial) ||
+                            !IsGenericSmbiosToken(smbios.sysSerial));
+
+    // Primary HWID V3 Core Anchor (CPU + SMBIOS; zero DXGI GPU dependency!)
+    {
+        std::string coreIn;
+        if (hasUniqueSmbios || guid.empty()) {
+            coreIn = "CR1M_HWID_CORE_V3|" + cpuSig + "|" + boardSig;
+        } else {
+            hb.usedMachineGuidFallback = true;
+            coreIn = "CR1M_HWID_CORE_V3_MG|" + cpuSig + "|" + boardSig + "|" + ToUpperAscii(guid);
+        }
+        BYTE hc[32]{};
+        ComputeSha256Bytes(coreIn.data(), coreIn.size(), hc);
+        WipeStr(coreIn);
+        hb.coreId = BytesToUpperHex(hc, 32);
+        SecureZeroMemory(hc, sizeof(hc));
+    }
+
+    // Non-PII one-way component hashes (for bounded self-healing CPU/BIOS upgrade verification)
+    hb.cpuHash = HashDomainLowerHex("CR1M_COMP_CPU_V1|", cpuSig);
+    if (hasValidUuid) {
+        hb.uuidHash = HashDomainLowerHex("CR1M_COMP_UUID_V1|", ToUpperAscii(smbios.uuidHex));
+    }
+    if (normBoardSig != "|||||") {
+        hb.boardHash = HashDomainLowerHex("CR1M_COMP_BOARD_V1|", normBoardSig);
+    }
+    if (!guid.empty()) {
+        hb.osGuidHash = HashDomainLowerHex("CR1M_COMP_OS_V1|", ToUpperAscii(guid));
+    }
+
+    // Legacy v2.6.0 DXGI GPU-coupled profile (kept ONLY for backward-compatible receipt check & auto-migration)
+    std::string gpuSig;
+    std::vector<std::string> allGpuSigs;
+    EnumerateGpuHardwareSigs(gpuSig, allGpuSigs);
 
     {
         std::string v2In = "CR1M_HWID_V2|" + cpuSig + "|" + boardSig + "|" + gpuSig;
@@ -340,17 +494,26 @@ HwidBundle ComputeHwidBundle() {
         SecureZeroMemory(h2, sizeof(h2));
     }
 
-    {
-        std::string ptIn = "CR1M_TRIAL_PHYS_V1|" + cpuSig + "|" + boardSig + "|" + gpuSig;
+    for (const auto& candGpu : allGpuSigs) {
+        std::string ptIn = "CR1M_TRIAL_PHYS_V1|" + cpuSig + "|" + boardSig + "|" + candGpu;
         BYTE ht[32]{};
         ComputeSha256Bytes(ptIn.data(), ptIn.size(), ht);
         WipeStr(ptIn);
-        hb.physTrialId = BytesToUpperHex(ht, 32);
+        std::string candId = BytesToUpperHex(ht, 32);
         SecureZeroMemory(ht, sizeof(ht));
+        if (hb.physTrialId.empty()) {
+            hb.physTrialId = candId;
+        }
+        if (hb.legacyCandidateIds.size() < 4 &&
+            std::find(hb.legacyCandidateIds.begin(), hb.legacyCandidateIds.end(), candId) == hb.legacyCandidateIds.end()) {
+            hb.legacyCandidateIds.push_back(std::move(candId));
+        }
     }
 
     WipeStr(cpuSig);
     WipeStr(boardSig);
+    WipeStr(normBoardSig);
+    WipeStr(guid);
     return hb;
 }
 

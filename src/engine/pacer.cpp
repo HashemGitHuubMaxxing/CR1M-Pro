@@ -116,22 +116,26 @@ Crm6TimerBindings PrepareCrm6Timers(HANDLE hp, DWORD pid, bool is64, uint64_t qp
 std::vector<uint8_t> BuildX64Cave(uint32_t targetFps, uint64_t ticksPerFrame,
                                   uint64_t pIatQpc, uint64_t pIatSleep,
                                   const Crm6TimerBindings& tb, uint32_t presSyncMode,
-                                  const AuthProof& proof) {
+                                  const AuthProof& proof,
+                                  uint32_t origFpsLimit, uint64_t fpsLimVa) {
     (void)presSyncMode;
     const uint32_t magic = proof.deriveCaveMagic();
     if (magic == 0) return {};
+    // Fail-proof trial expiry cap: 30 FPS if user ran at 30, otherwise clean stock 60 FPS (never >60).
+    uint32_t dropFps = (origFpsLimit >= 30 && origFpsLimit < 60) ? origFpsLimit : 60u;
 
     CaveBuilder c(0x1400);
-    c.u32(magic); c.u32(targetFps);
-    c.u64(ticksPerFrame); c.u64(tb.spinMargin);
-    c.u64(0);
-    c.u64(pIatQpc); c.u64(pIatSleep);
-    c.u64(0); c.u64(tb.pSetWTEx);
-    c.u64(tb.pWFSO); c.u64(tb.scaleQ20);
-    c.u64(0); c.u64(tb.hTimerLoop);
-    c.u32(0); c.u32(0);
-    c.u32(0); c.u32(0);
-    c.u64(0); c.u64(tb.maxGuardTicks ? tb.maxGuardTicks : 500000ULL);
+    c.u32(magic); c.u32(targetFps);                                   // +0x00, +0x04
+    c.u64(ticksPerFrame); c.u64(tb.spinMargin);                       // +0x08, +0x10
+    c.u32(dropFps); c.u32(0);                                         // +0x18 (dropFps <= 60), +0x1C (leaseExpiredFlag)
+    c.u64(pIatQpc); c.u64(pIatSleep);                                 // +0x20, +0x28
+    c.u64(fpsLimVa); c.u64(tb.pSetWTEx);                              // +0x30 (fpsLimVa), +0x38
+    c.u64(tb.pWFSO); c.u64(tb.scaleQ20);                              // +0x40, +0x48
+    c.u64(0); c.u64(tb.hTimerLoop);                                   // +0x50 (leaseQpc), +0x58
+    c.u32(0); c.u32(0);                                               // +0x60, +0x64 (wtCalls)
+    c.u32(0); c.u32(0);                                               // +0x68 (spinCalls), +0x6C (loopCalls)
+    c.u64(0); c.u64(tb.maxGuardTicks ? tb.maxGuardTicks : 500000ULL); // +0x70, +0x78
+    c.u32(0); c.u32(0);                                               // +0x80 (trialSnapVal = 0.0f), +0x84
     c.padZeroTo(kCaveCodeOffset);
 
     c.bytes({0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x8B, 0xD9});
@@ -217,8 +221,26 @@ std::vector<uint8_t> BuildX64Cave(uint32_t targetFps, uint64_t ticksPerFrame,
     size_t lb_done = c.pos();
     c.bytes({0x48, 0x83, 0xC4, 0x50, 0x5F, 0x5E, 0x5B, 0xC3});
 
+    size_t lb_lexp = c.pos();
+    c.patch32(lb_jae_lexp, lb_lexp);
+    // CM70 W^X lease-expiry handler (RW Page 0 + RW .data only, zero VirtualProtect):
+    // 1) Drop dynamic targetFps (+0x04) to safe 60 FPS (or 30) so rGetFps returns 60 FPS immediately
+    // 2) Mark leaseExpiredFlag (+0x1C) = 1 and zero ticksPerFrame (+0x08) to bypass pacer -> stock Sleep
+    // 3) Flip trialSnapVal (+0x80) from 0.0f to 0.1f (0x3DCCCCCD) so Trial Aim Snap reverts immediately
+    // 4) Restore game .data global *fpsLimVa (+0x30) to 60 FPS if non-null
+    c.bytes({0x8B, 0x05}); c.rip32(0x18);
+    c.bytes({0x89, 0x05}); c.rip32(0x04);
+    c.bytes({0xC7, 0x05}); c.rip32_imm4(0x1C); c.u32(1u);
+    c.bytes({0x31, 0xD2});
+    c.bytes({0x48, 0x89, 0x15}); c.rip32(0x08);
+    c.bytes({0xC7, 0x05}); c.rip32_imm4(0x80); c.u32(0x3DCCCCCDu);
+    c.bytes({0x48, 0x8B, 0x15}); c.rip32(0x30);
+    c.bytes({0x48, 0x85, 0xD2});
+    size_t lb_jz_nofpsva = c.jcc32(0x84);
+    c.bytes({0x89, 0x02});
+
     size_t lb_fb = c.pos();
-    c.patch32(lb_jz_fb, lb_fb); c.patch32(lb_jae_fb, lb_fb); c.patch32(lb_jae_lexp, lb_fb);
+    c.patch32(lb_jz_fb, lb_fb); c.patch32(lb_jae_fb, lb_fb); c.patch32(lb_jz_nofpsva, lb_fb);
     c.bytes({0x89, 0xD9, 0x48, 0x8B, 0x05}); c.rip32(0x28);
     c.bytes({0xFF, 0x10});
     size_t lb_jmp_d = c.jmp32();
@@ -232,37 +254,44 @@ std::vector<uint8_t> BuildX64Cave(uint32_t targetFps, uint64_t ticksPerFrame,
 std::vector<uint8_t> BuildX86Cave(uint32_t caveBase32, uint32_t targetFps, uint64_t ticksPerFrame,
                                   uint32_t pIatQpc, uint32_t pIatSleep,
                                   uint32_t switchJoinVa, const Crm6TimerBindings& tb,
-                                  uint32_t presSyncMode, const AuthProof& proof) {
+                                  uint32_t presSyncMode, const AuthProof& proof,
+                                  uint32_t origFpsLimit, uint32_t fpsLimVa) {
     (void)presSyncMode;
     const uint32_t magic = proof.deriveCaveMagic();
     if (magic == 0) return {};
+    uint32_t dropFps = (origFpsLimit >= 30 && origFpsLimit < 60) ? origFpsLimit : 60u;
 
     CaveBuilder c(0x1820);
-    uint32_t aTargetFps  = caveBase32 + 0x04;
-    uint32_t aTicksLo    = caveBase32 + 0x08, aTicksHi    = caveBase32 + 0x0C;
-    uint32_t aMarginLo   = caveBase32 + 0x10;
-    uint32_t aQpcPtr     = caveBase32 + 0x20, aSlpPtr     = caveBase32 + 0x28;
-    uint32_t aSetWTEx    = caveBase32 + 0x38;
-    uint32_t aWFSO       = caveBase32 + 0x40;
-    uint32_t aScaleQ20   = caveBase32 + 0x48;
-    uint32_t aLeaseLo    = caveBase32 + 0x50, aLeaseHi    = caveBase32 + 0x54;
-    uint32_t aHTimerLoop = caveBase32 + 0x58;
-    uint32_t aWtCalls    = caveBase32 + 0x64;
-    uint32_t aSpinCalls  = caveBase32 + 0x68;
-    uint32_t aLoopCalls  = caveBase32 + 0x6C;
-    uint32_t aLastLoopLo = caveBase32 + 0x70, aLastLoopHi = caveBase32 + 0x74;
-    uint32_t aMaxGuardLo = caveBase32 + 0x78;
+    uint32_t aTargetFps    = caveBase32 + 0x04;
+    uint32_t aTicksLo      = caveBase32 + 0x08, aTicksHi      = caveBase32 + 0x0C;
+    uint32_t aMarginLo     = caveBase32 + 0x10;
+    uint32_t aOrigFps      = caveBase32 + 0x18;
+    uint32_t aLeaseExpFlag = caveBase32 + 0x1C;
+    uint32_t aQpcPtr       = caveBase32 + 0x20, aSlpPtr       = caveBase32 + 0x28;
+    uint32_t aFpsLimVa     = caveBase32 + 0x30;
+    uint32_t aSetWTEx      = caveBase32 + 0x38;
+    uint32_t aWFSO         = caveBase32 + 0x40;
+    uint32_t aScaleQ20     = caveBase32 + 0x48;
+    uint32_t aLeaseLo      = caveBase32 + 0x50, aLeaseHi      = caveBase32 + 0x54;
+    uint32_t aHTimerLoop   = caveBase32 + 0x58;
+    uint32_t aWtCalls      = caveBase32 + 0x64;
+    uint32_t aSpinCalls    = caveBase32 + 0x68;
+    uint32_t aLoopCalls    = caveBase32 + 0x6C;
+    uint32_t aLastLoopLo   = caveBase32 + 0x70, aLastLoopHi   = caveBase32 + 0x74;
+    uint32_t aMaxGuardLo   = caveBase32 + 0x78;
+    uint32_t aTrialSnap    = caveBase32 + 0x80;
 
     c.u32(magic); c.u32(targetFps);
     c.u64(ticksPerFrame); c.u64(tb.spinMargin);
-    c.u64(0);
+    c.u32(dropFps); c.u32(0);
     c.u64(static_cast<uint64_t>(pIatQpc)); c.u64(static_cast<uint64_t>(pIatSleep));
-    c.u64(0); c.u64(tb.pSetWTEx);
+    c.u64(static_cast<uint64_t>(fpsLimVa)); c.u64(tb.pSetWTEx);
     c.u64(tb.pWFSO); c.u64(tb.scaleQ20);
     c.u64(0); c.u64(tb.hTimerLoop);
     c.u32(0); c.u32(0);
     c.u32(0); c.u32(0);
     c.u64(0); c.u64(tb.maxGuardTicks ? tb.maxGuardTicks : 500000ULL);
+    c.u32(0); c.u32(0);
     c.padZeroTo(kCaveCodeOffset);
 
     c.bytes({0x53, 0x56, 0x57, 0x55, 0x83, 0xEC, 0x20});
@@ -276,8 +305,13 @@ std::vector<uint8_t> BuildX86Cave(uint32_t caveBase32, uint32_t targetFps, uint6
     c.bytes({0x8D, 0x04, 0x24, 0x50, 0xA1}); c.u32(aQpcPtr); c.bytes({0xFF, 0x10});
     c.bytes({0x8B, 0x44, 0x24, 0x00, 0x8B, 0x54, 0x24, 0x04});
 
-    c.bytes({0x8B, 0x0D}); c.u32(aLeaseLo);
-    c.bytes({0x8B, 0x1D}); c.u32(aLeaseHi);
+    // Atomic 64-bit leaseQpc read on x86 (prevents torn read during 1s renewal or live license unlock)
+    size_t lb_lrd = c.pos();
+    c.bytes({0x8B, 0x1D}); c.u32(aLeaseHi); // mov ebx, [aLeaseHi]
+    c.bytes({0x8B, 0x0D}); c.u32(aLeaseLo); // mov ecx, [aLeaseLo]
+    c.bytes({0x3B, 0x1D}); c.u32(aLeaseHi); // cmp ebx, [aLeaseHi]
+    size_t lb_jne_lrd = c.jcc32(0x85);      // jne lb_lrd
+    c.patch32(lb_jne_lrd, lb_lrd);
     c.bytes({0x89, 0xCE, 0x09, 0xDE});
     size_t lb_jz_lok = c.jcc32(0x84);
     c.bytes({0x39, 0xDA});
@@ -369,9 +403,23 @@ std::vector<uint8_t> BuildX86Cave(uint32_t caveBase32, uint32_t targetFps, uint6
     size_t lb_done = c.pos();
     c.bytes({0x83, 0xC4, 0x20, 0x5D, 0x5F, 0x5E, 0x5B, 0xC2, 0x04, 0x00});
 
+    size_t lb_lexp = c.pos();
+    c.patch32(lb_ja_lexp, lb_lexp); c.patch32(lb_jae_lexp, lb_lexp);
+    // CM70 W^X lease-expiry handler (x86: RW Page 0 + RW .data only, zero VirtualProtect)
+    c.bytes({0xA1}); c.u32(aOrigFps);
+    c.bytes({0xA3}); c.u32(aTargetFps);
+    c.bytes({0xC7, 0x05}); c.u32(aLeaseExpFlag); c.u32(1u);
+    c.bytes({0x31, 0xD2});
+    c.bytes({0x89, 0x15}); c.u32(aTicksLo);
+    c.bytes({0x89, 0x15}); c.u32(aTicksHi);
+    c.bytes({0xC7, 0x05}); c.u32(aTrialSnap); c.u32(0x3DCCCCCDu);
+    c.bytes({0x8B, 0x15}); c.u32(aFpsLimVa);
+    c.bytes({0x85, 0xD2});
+    size_t lb_jz_nofpsva = c.jcc32(0x84);
+    c.bytes({0x89, 0x02});
+
     size_t lb_fb = c.pos();
-    c.patch32(lb_jz_fb, lb_fb);    c.patch32(lb_jae_fb, lb_fb);
-    c.patch32(lb_ja_lexp, lb_fb);  c.patch32(lb_jae_lexp, lb_fb);
+    c.patch32(lb_jz_fb, lb_fb); c.patch32(lb_jae_fb, lb_fb); c.patch32(lb_jz_nofpsva, lb_fb);
     c.bytes({0xFF, 0x74, 0x24, 0x18, 0xA1}); c.u32(aSlpPtr); c.bytes({0xFF, 0x10});
     size_t lb_jmp_d = c.jmp32();
     c.patch32(lb_jmp_d, lb_done);

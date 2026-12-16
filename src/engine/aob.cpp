@@ -611,11 +611,13 @@ uint32_t ResolveLoopBByIat(const uint8_t* txt, size_t txtSz, uint32_t txtRva,
             if (txt[i] == 0xE8 && txt[i + 5] == 0x90 && HasDiv1000Prefix(txt, i)) {
                 int32_t rel = 0;
                 memcpy(&rel, txt + i + 1, 4);
-                uintptr_t cand = baseAddr + txtRva + i + 5 + static_cast<intptr_t>(rel);
+                uintptr_t cand = is64
+                    ? (baseAddr + txtRva + i + 5 + static_cast<intptr_t>(rel))
+                    : static_cast<uintptr_t>(static_cast<uint32_t>(baseAddr) + txtRva + static_cast<uint32_t>(i) + 5u + static_cast<uint32_t>(rel));
                 uint32_t mag = 0;
                 bool matched = false;
                 if (cand >= kCaveCodeOffset && ReadMem(hp, cand - kCaveCodeOffset, &mag, 4) &&
-                    mag == caveMagic) {
+                    (mag == caveMagic || mag == kCaveMagicCrm69 || mag == kCaveMagicCrm68 || mag == kCaveMagicCrm67 || mag == kCaveMagicCrm66)) {
                     matched = true;
                 } else if (cand >= 0x80 && ReadMem(hp, cand - 0x80, &mag, 4) &&
                            (mag == caveMagic || mag == kCaveMagicCrm65 || mag == kCaveMagicCrm64 ||
@@ -668,7 +670,7 @@ uint32_t ResolveGetFpsNearLoopB(const uint8_t* txt, size_t txtSz, uint32_t txtRv
             if (txt[tOff] == 0xA1 && txt[tOff + 5] == 0xC3) {
                 uint32_t va = 0;
                 memcpy(&va, txt + tOff + 1, 4);
-                stock = (va > static_cast<uint32_t>(baseAddr) && va < static_cast<uint32_t>(baseAddr) + 0x10000000u);
+                stock = (va >= 0x10000u);
             }
             bool patched = (txt[tOff] == 0xB8 && txt[tOff + 5] == 0xC3);
             looksLikeGetFps = (stock || patched);

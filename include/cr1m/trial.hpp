@@ -21,16 +21,27 @@ struct Kernel32Iat;
 inline constexpr uint64_t TRIAL_BUDGET_SECONDS = 15ULL * 60ULL;
 
 struct ServerTrialStatus {
-    bool     networkOk = false;
-    DWORD    httpCode = 0;
-    uint64_t usedSeconds = 0;
-    uint64_t remainingSeconds = 0;
-    uint64_t serverUtc = 0;
-    bool     expired = false;
+    bool        networkOk = false;
+    DWORD       httpCode = 0;
+    uint64_t    usedSeconds = 0;
+    uint64_t    remainingSeconds = 0;
+    uint64_t    serverUtc = 0;
+    bool        expired = false;
+    bool        settledUnclean = false;
+    std::string sessionId;
 };
 
 uint64_t          GetUnixUtcSeconds();
+ServerTrialStatus QueryServerTrialPeek(const HwidBundle& hb);
+ServerTrialStatus BeginServerTrialSession(const HwidBundle& hb, PersistentHttpsClient* client = nullptr);
 ServerTrialStatus QueryServerTrialStart(const HwidBundle& hb);
+ServerTrialStatus SyncServerTrialUsageEx(const HwidBundle& hb,
+                                         const std::string& sessionId,
+                                         uint64_t usedSeconds,
+                                         bool endSession = false,
+                                         PersistentHttpsClient* client = nullptr,
+                                         DWORD connectMs = 2500,
+                                         DWORD rwMs = 3000);
 bool              SyncServerTrialUsage(const HwidBundle& hb, uint64_t usedSeconds,
                                        DWORD connectMs = 2500, DWORD rwMs = 3000);
 uint64_t          LoadLocalTrialUsedSeconds(const std::string& trialKeyId);
@@ -38,10 +49,14 @@ void              SaveLocalTrialUsedSeconds(const std::string& trialKeyId, uint6
 
 std::optional<AuthProof> ActivateTrialTokenFromPub();
 
+PersistentHttpsClient& GetWatchdogHttpClient();
 void InitWatchdogCtrlLock();
+void ArmTrialCloseRevert(ModSessionState* sess, AuthSession* auth, AuthProof* proof);
+void DisarmTrialCloseRevert();
 BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType);
 
-void RunLiveTrialWatchdog(AuthSession& auth,
+// Returns true when the 15-minute Free Test Drive expired and the caller should cleanly restart the terminal.
+bool RunLiveTrialWatchdog(AuthSession& auth,
                           ModSessionState& sess,
                           AuthProof& proof,
                           const std::vector<uint8_t>& txtBuf,

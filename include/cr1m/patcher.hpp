@@ -19,7 +19,7 @@ void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionStat
                                          bool allowSwapEffectUpgrade = false,
                                          SwapTokenState* outExeSwapBefore = nullptr,
                                          bool* outRegOk = nullptr);
-void RevertModEffects(ModSessionState& sess);
+void RevertModEffects(ModSessionState& sess, bool fastClose = false);
 
 bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt, uint32_t txtRva,
                      const Kernel32Iat& iat, uint32_t targetFps, PatchReport& report,

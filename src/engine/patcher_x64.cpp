@@ -23,7 +23,7 @@ bool ApplyPatchLogged(HANDLE hp, uintptr_t base, uint32_t rva, const void* d, si
 }
 
 bool FixSnapDispX64(HANDLE hp, uintptr_t base, uint32_t dispRva, const RdataSlice* rdata,
-                    PatchReport& rep, ModSessionState* sess) {
+                    PatchReport& rep, ModSessionState* sess, uintptr_t trialSnapVa = 0) {
     if (!dispRva) { ++rep.failCount; return false; }
     int32_t disp = 0;
     if (!ReadMem(hp, base + dispRva, &disp, 4)) { ++rep.failCount; return false; }
@@ -32,6 +32,18 @@ bool FixSnapDispX64(HANDLE hp, uintptr_t base, uint32_t dispRva, const RdataSlic
     float cur = -1.0f, nxt = -1.0f;
     ReadMem(hp, target, &cur, 4);
     ReadMem(hp, target + 4, &nxt, 4);
+
+    if (trialSnapVa != 0) {
+        if (target == trialSnapVa) { ++rep.okCount; return true; }
+        if (cur == 0.1f || cur == 0.0f) {
+            int64_t newDisp64 = static_cast<int64_t>(trialSnapVa) - static_cast<int64_t>(base + instrNextRva);
+            if (newDisp64 >= INT32_MIN && newDisp64 <= INT32_MAX) {
+                int32_t newDisp = static_cast<int32_t>(newDisp64);
+                return ApplyPatchLogged(hp, base, dispRva, &newDisp, 4, rep, sess);
+            }
+        }
+    }
+
     if (cur == 0.0f) { ++rep.okCount; return true; }
     if (cur == 0.1f && nxt == 0.0f) {
         int32_t newDisp = disp + 4;
@@ -79,10 +91,10 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
 
     // 1. Tier 1 hardened primary AOBs + Tier 2 local structural fallbacks
     uint32_t rSwitchT = ScanAob(txt.data(), txt.size(), txtRva,
-        "8B 7C 24 ?? 83 F8 01 75 ?? BF 3C 00 00 00 E9 ?? ?? 00 00 83 F8 02 75 ?? BF ?? ?? ?? ?? E9 ?? ?? 00 00 E8", 24);
+        "8B 7C 24 ?? 83 F8 01 75 ?? BF 3C 00 00 00 E9 ?? ?? 00 00 83 F8 02 75 ?? BF|E9 ?? ?? ?? ?? E9 ?? ?? 00 00 E8", 24);
     if (!rSwitchT) {
         rSwitchT = ScanAob(txt.data(), txt.size(), txtRva,
-            "83 F8 01 75 ?? BF 3C 00 00 00 E9 ?? ?? 00 00 83 F8 02 75 ?? BF ?? ?? ?? ?? E9 ?? ?? 00 00", 20);
+            "83 F8 01 75 ?? BF 3C 00 00 00 E9 ?? ?? 00 00 83 F8 02 75 ?? BF|E9 ?? ?? ?? ?? E9 ?? ?? 00 00", 20);
     }
 
     uint32_t rLoopB = ScanAob(txt.data(), txt.size(), txtRva,
@@ -109,29 +121,40 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     }
 
     uint32_t fpsLimRva = 0;
-    auto extractLimitFromGetSet = [&](uint32_t gRva, uint32_t sRva) {
-        if (!fpsLimRva && gRva) {
-            uint8_t b[7]{};
-            if (ReadMem(hp, base + gRva, b, 7) && b[0] == 0x8B && b[1] == 0x05) {
-                int32_t disp = *reinterpret_cast<int32_t*>(b + 2);
-                fpsLimRva = gRva + 6 + static_cast<uint32_t>(disp);
-            }
+    auto isLikelyModuleDataRva = [&](int64_t candRva) -> bool {
+        if (candRva <= static_cast<int64_t>(txtRva + txt.size()) || candRva >= 0x10000000LL) return false;
+        uint32_t maybeMag = 0;
+        if (candRva >= 4 && ReadMem(hp, base + static_cast<uintptr_t>(candRva) - 4, &maybeMag, 4) &&
+            (maybeMag == caveMagic || maybeMag == kCaveMagicCrm69 || maybeMag == kCaveMagicCrm68 || maybeMag == kCaveMagicCrm67 || maybeMag == kCaveMagicCrm66)) {
+            return false;
         }
+        return true;
+    };
+    auto extractLimitFromGetSet = [&](uint32_t gRva, uint32_t sRva) {
         if (!fpsLimRva && sRva) {
             uint8_t b[7]{};
             if (ReadMem(hp, base + sRva, b, 7) && b[0] == 0x89 && b[1] == 0x0D) {
                 int32_t disp = *reinterpret_cast<int32_t*>(b + 2);
-                fpsLimRva = sRva + 6 + static_cast<uint32_t>(disp);
+                int64_t cand = static_cast<int64_t>(sRva) + 6 + static_cast<int64_t>(disp);
+                if (isLikelyModuleDataRva(cand)) fpsLimRva = static_cast<uint32_t>(cand);
+            }
+        }
+        if (!fpsLimRva && gRva) {
+            uint8_t b[7]{};
+            if (ReadMem(hp, base + gRva, b, 7) && b[0] == 0x8B && b[1] == 0x05) {
+                int32_t disp = *reinterpret_cast<int32_t*>(b + 2);
+                int64_t cand = static_cast<int64_t>(gRva) + 6 + static_cast<int64_t>(disp);
+                if (isLikelyModuleDataRva(cand)) fpsLimRva = static_cast<uint32_t>(cand);
             }
         }
     };
     extractLimitFromGetSet(rGetFps, 0);
 
     uint32_t rSetFps = ScanAob(txt.data(), txt.size(), txtRva,
-        "49 8B 73 28 49 8B E3 41 5E 5F 5D C3 CC CC CC 89|C3 ?? ?? ?? ?? ?? C3|90 CC CC CC CC CC CC CC CC CC 48 89 5C 24 18 48 89 74 24 20 88 54 24 10 57 48", 15);
+        "49 8B 73 28 49 8B E3 41 5E 5F 5D C3 CC CC CC ?? ?? ?? ?? ?? ?? C3|90 CC CC CC CC CC CC CC CC CC 48 89 5C 24 18 48 89 74 24 20 88 54 24 10 57 48", 15);
     if (!rSetFps) {
         rSetFps = ScanAob(txt.data(), txt.size(), txtRva,
-            "89|C3 ?? ?? ?? ?? ?? C3|90 CC CC CC CC CC CC CC CC CC 48 89 5C 24 18 88 54 24 10 56 57 41 56 48 81 EC ?? ?? 00 00 48 8B 05", 0);
+            "?? ?? ?? ?? ?? ?? C3|90 CC CC CC CC CC CC CC CC CC 48 89 5C 24 18 88 54 24 10 56 57 41 56 48 81 EC ?? ?? 00 00 48 8B 05", 0);
     }
     auto resolveSetFpsFromGetPair = [&](uint32_t gRva) -> uint32_t {
         if (!gRva) return 0;
@@ -147,7 +170,8 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
                 if (cand < txtRva || static_cast<size_t>(cand - txtRva) + 7u > txt.size()) continue;
                 const uint8_t* p = &txt[cand - txtRva];
                 bool unpatched = (p[0] == 0x89 && p[1] == 0x0D && p[6] == 0xC3);
-                bool patched   = (p[0] == 0xC3 && p[1] == 0x90 && p[2] == 0x90 && p[3] == 0x90 && p[4] == 0x90 && p[5] == 0x90 && p[6] == 0x90);
+                bool patched   = (p[0] == 0xC3 && p[1] == 0x90 && p[2] == 0x90 && p[3] == 0x90 && p[4] == 0x90 && p[5] == 0x90 && p[6] == 0x90) ||
+                                 (p[0] == 0xE9 && p[5] == 0x90 && p[6] == 0x90);
                 if (unpatched || patched) {
                     if (found && found != cand) return 0;
                     found = cand;
@@ -287,6 +311,185 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     uint8_t fpsB[4];
     memcpy(fpsB, &targetFps, 4);
 
+    // 3a. Capture stock FPS limit before patching and deploy/reuse CM67 W^X Cave FIRST
+    //     so rGetFps and Trial Aim Snap can bind directly to Page 0 RW slots!
+    uint32_t origFpsLimit = 60;
+    if (fpsLimRva) {
+        uint32_t curLim = 60;
+        if (ReadMem(hp, base + fpsLimRva, &curLim, 4) && curLim >= 30 && curLim <= 120) {
+            origFpsLimit = curLim;
+        }
+        if (sess) {
+            sess->fpsLimRva = fpsLimRva;
+            sess->origFpsLimit = origFpsLimit;
+        }
+    }
+
+    uintptr_t activeCaveBase = 0;
+    if (rLoopB && iat.pQpcRva && iat.pSleepRva) {
+        LARGE_INTEGER qf{}, qn{};
+        QueryPerformanceFrequency(&qf);
+        QueryPerformanceCounter(&qn);
+        uint64_t ticks = static_cast<uint64_t>(qf.QuadPart) / targetFps;
+        uint64_t initLeaseQpc = proof.computeInitialLeaseQpc(static_cast<uint64_t>(qn.QuadPart),
+                                                             static_cast<uint64_t>(qf.QuadPart));
+
+        if (rPresentBuf) {
+            uint8_t pb[6]{};
+            if (ReadMem(hp, base + rPresentBuf, pb, 6) && pb[0] == 0xE8 && pb[5] == 0x90) {
+                static constexpr uint8_t origPres[6] = { 0x45, 0x33, 0xC0, 0xFF, 0x50, 0x40 };
+                PatchVerified(hp, base, rPresentBuf, origPres, 6, nullptr);
+            }
+        }
+
+        uint8_t curCall[6]{};
+        ReadMem(hp, base + rLoopB, curCall, 6);
+        uintptr_t existingCave = 0;
+        uintptr_t legacyCave = 0;
+        bool legacyIsCrm6 = false;
+        if (curCall[0] == 0xE8) {
+            int32_t rel = *reinterpret_cast<int32_t*>(curCall + 1);
+            uintptr_t cand = base + rLoopB + 5 + static_cast<int64_t>(rel);
+            uint32_t mag = 0;
+            if (cand >= kCaveCodeOffset && ReadMem(hp, cand - kCaveCodeOffset, &mag, 4)) {
+                if (mag == caveMagic) {
+                    existingCave = cand - kCaveCodeOffset;
+                } else if (mag == kCaveMagicCrm69 || mag == kCaveMagicCrm68 || mag == kCaveMagicCrm67 || mag == kCaveMagicCrm66) {
+                    legacyCave = cand - kCaveCodeOffset;
+                    legacyIsCrm6 = true;
+                }
+            }
+            if (!existingCave && !legacyCave && cand >= 0x80 && ReadMem(hp, cand - 0x80, &mag, 4)) {
+                if (mag == kCaveMagicCrm65 || mag == kCaveMagicCrm64 || mag == kCaveMagicCrm63 ||
+                    mag == kCaveMagicCrm62 || mag == kCaveMagicCrm61 || mag == kCaveMagicCrm6) {
+                    legacyCave = cand - 0x80;
+                    legacyIsCrm6 = true;
+                }
+            }
+            if (!existingCave && !legacyCave && cand >= 0x60 && ReadMem(hp, cand - 0x60, &mag, 4) &&
+                (mag == kCaveMagicCrm5 || mag == kCaveMagicV24 || mag == kCaveMagicCrm4)) {
+                legacyCave = cand - 0x60;
+            }
+        }
+
+        bool forceSpin = (sess && sess->forceSpinPacer);
+        if (existingCave) {
+            uint32_t savedOrig = 60;
+            if (ReadMem(hp, existingCave + 0x18, &savedOrig, 4) && savedOrig >= 30 && savedOrig <= 120) {
+                origFpsLimit = savedOrig;
+                if (sess) sess->origFpsLimit = savedOrig;
+            }
+            uint64_t savedLimVa = 0;
+            if (!fpsLimRva && ReadMem(hp, existingCave + 0x30, &savedLimVa, 8) &&
+                savedLimVa > base && (savedLimVa - base) < 0x10000000ULL) {
+                fpsLimRva = static_cast<uint32_t>(savedLimVa - base);
+                if (sess) sess->fpsLimRva = fpsLimRva;
+            }
+
+            uint32_t newFps = targetFps;
+            uint32_t zeroExp = 0;
+            uint32_t zeroSnap = 0;
+            SIZE_T bw = 0;
+            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x04), &newFps, 4, &bw);
+            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x08), &ticks, 8, &bw);
+            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x1C), &zeroExp, 4, &bw);
+            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x50), &initLeaseQpc, 8, &bw);
+            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x80), &zeroSnap, 4, &bw);
+            uint64_t curH = 0;
+            if (ReadMem(hp, existingCave + 0x58, &curH, 8)) {
+                if (forceSpin && curH != 0) {
+                    uint64_t z = 0;
+                    WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &z, 8, &bw);
+                } else if (!forceSpin && curH == 0) {
+                    uint64_t newH = CreateHighResRemoteTimer(hp);
+                    if (newH) WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &newH, 8, &bw);
+                }
+            }
+            activeCaveBase = existingCave;
+            if (sess) sess->caveBase = existingCave;
+            ++report.okCount;
+            report.pacerOk = true;
+        } else if (legacyCave || (curCall[0] == 0xFF && curCall[1] == 0x15)) {
+            if (legacyCave && legacyIsCrm6) {
+                uint32_t savedOrig = 60;
+                if (ReadMem(hp, legacyCave + 0x18, &savedOrig, 4) && savedOrig >= 30 && savedOrig <= 120) {
+                    origFpsLimit = savedOrig;
+                    if (sess) sess->origFpsLimit = savedOrig;
+                }
+                uint64_t savedLimVa = 0;
+                if (!fpsLimRva && ReadMem(hp, legacyCave + 0x30, &savedLimVa, 8) &&
+                    savedLimVa > base && (savedLimVa - base) < 0x10000000ULL) {
+                    fpsLimRva = static_cast<uint32_t>(savedLimVa - base);
+                    if (sess) sess->fpsLimRva = fpsLimRva;
+                }
+            }
+            uintptr_t caveBase = AllocNearModule(hp, base + rLoopB, kCaveTotalSize);
+            if (!caveBase) {
+                ++report.failCount;
+            } else {
+                Crm6TimerBindings tb = PrepareCrm6Timers(hp, targetPid, true, static_cast<uint64_t>(qf.QuadPart), forceSpin);
+                auto closeRemoteTimer = [&]() {
+                    if (tb.hTimerLoop) {
+                        DuplicateHandle(hp, reinterpret_cast<HANDLE>(tb.hTimerLoop), NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+                        tb.hTimerLoop = 0;
+                    }
+                };
+                uint64_t fpsLimVa = fpsLimRva ? (static_cast<uint64_t>(base) + fpsLimRva) : 0ULL;
+                auto cave = BuildX64Cave(targetFps, ticks, base + iat.pQpcRva, base + iat.pSleepRva,
+                                         tb, 0u, proof, origFpsLimit, fpsLimVa);
+                if (cave.size() < kCaveCodeOffset + 0x400) {
+                    closeRemoteTimer();
+                    VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
+                    ++report.failCount;
+                } else {
+                    memcpy(cave.data() + 0x50, &initLeaseQpc, 8);
+                    SIZE_T bw = 0;
+                    DWORD oldCodeProt = 0;
+                    if (!WriteProcessMemory(hp, reinterpret_cast<LPVOID>(caveBase), cave.data(), cave.size(), &bw) ||
+                        bw != cave.size() ||
+                        !VirtualProtectEx(hp, reinterpret_cast<LPVOID>(caveBase + kCaveCodeOffset), 0x1000, PAGE_EXECUTE_READ, &oldCodeProt)) {
+                        closeRemoteTimer();
+                        VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
+                        ++report.failCount;
+                    } else {
+                        FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(caveBase + kCaveCodeOffset), 0x1000);
+                        int64_t rel64 = static_cast<int64_t>(caveBase + kCaveCodeOffset) - static_cast<int64_t>(base + rLoopB + 5);
+                        if (rel64 < INT32_MIN || rel64 > INT32_MAX) {
+                            closeRemoteTimer();
+                            VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
+                            ++report.failCount;
+                        } else {
+                            int32_t rel32 = static_cast<int32_t>(rel64);
+                            uint8_t hook[6] = { 0xE8, 0, 0, 0, 0, 0x90 };
+                            memcpy(hook + 1, &rel32, 4);
+                            report.pacerOk = ApplyPatchLogged(hp, base, rLoopB, hook, 6, report, sess);
+                            if (report.pacerOk) {
+                                activeCaveBase = caveBase;
+                                if (sess) sess->caveBase = caveBase;
+                                if (legacyCave) {
+                                    uint64_t zeroTicks = 0;
+                                    WriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x08), &zeroTicks, 8, &bw);
+                                    if (legacyIsCrm6) {
+                                        uint32_t zeroPres = 0;
+                                        WriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x60), &zeroPres, 4, &bw);
+                                    }
+                                }
+                            } else {
+                                closeRemoteTimer();
+                                VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            ++report.failCount;
+        }
+    } else {
+        ++report.failCount;
+    }
+
+    // 3b. Core FPS Unlock & Win10 patches (rGetFps dynamically reads caveBase + 0x04; rSetFps = ret!)
     bool swOk = false, gfOk = false, sfOk = false, w10Ok = false;
     if (rSwitchT) {
         uint8_t sw[5] = { 0xBF, fpsB[0], fpsB[1], fpsB[2], fpsB[3] };
@@ -296,19 +499,25 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     }
 
     if (fpsLimRva) {
-        if (sess) {
-            sess->fpsLimRva = fpsLimRva;
-            uint32_t curLim = 60;
-            if (ReadMem(hp, base + fpsLimRva, &curLim, 4) && curLim >= 30 && curLim <= 120) {
-                sess->origFpsLimit = curLim;
-            }
-        }
         ApplyPatchLogged(hp, base, fpsLimRva, fpsB, 4, report, sess);
     }
 
     if (rGetFps) {
-        uint8_t gf[7] = { 0xB8, fpsB[0], fpsB[1], fpsB[2], fpsB[3], 0xC3, 0x90 };
-        gfOk = ApplyPatchLogged(hp, base, rGetFps, gf, 7, report, sess);
+        bool usedDynamic = false;
+        if (activeCaveBase != 0) {
+            int64_t disp64 = static_cast<int64_t>(activeCaveBase + 0x04) - static_cast<int64_t>(base + rGetFps + 6);
+            if (disp64 >= INT32_MIN && disp64 <= INT32_MAX) {
+                int32_t disp32 = static_cast<int32_t>(disp64);
+                uint8_t gf[7] = { 0x8B, 0x05, 0, 0, 0, 0, 0xC3 };
+                memcpy(gf + 2, &disp32, 4);
+                gfOk = ApplyPatchLogged(hp, base, rGetFps, gf, 7, report, sess);
+                usedDynamic = true;
+            }
+        }
+        if (!usedDynamic) {
+            uint8_t gf[7] = { 0xB8, fpsB[0], fpsB[1], fpsB[2], fpsB[3], 0xC3, 0x90 };
+            gfOk = ApplyPatchLogged(hp, base, rGetFps, gf, 7, report, sess);
+        }
     } else {
         ++report.failCount;
     }
@@ -338,7 +547,7 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     }
     report.fpsCoreOk = swOk && gfOk && sfOk && w10Ok;
 
-    // 4. Apply Verified Precision 1:1 Aim Fixes
+    // 4. Apply Verified Precision 1:1 Aim Fixes (Trial Mode routes Aim Snap through CM67 Page 0 +0x80!)
     bool rbOk = false, raOk = false, rfOk = false, sn1Ok = false, sn2Ok = false;
     if (rRotBr) {
         uint8_t curBr[2]{};
@@ -389,8 +598,9 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         ++report.failCount;
     }
 
-    sn1Ok = FixSnapDispX64(hp, base, rUpdSnap, rdata, report, sess);
-    sn2Ok = FixSnapDispX64(hp, base, rUpdRotSnap, rdata, report, sess);
+    uintptr_t trialSnapVa = (proof.isTrial() && activeCaveBase != 0) ? (activeCaveBase + 0x80) : 0;
+    sn1Ok = FixSnapDispX64(hp, base, rUpdSnap, rdata, report, sess, trialSnapVa);
+    sn2Ok = FixSnapDispX64(hp, base, rUpdRotSnap, rdata, report, sess, trialSnapVa);
     report.aimOk = rbOk && raOk && rfOk && sn1Ok && sn2Ok;
 
     // 5. Silhouette Spotting Hitch & Precache Camouflage Fixes
@@ -437,118 +647,6 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         report.failCount += 2;
     }
     report.spottingOk = svOk && saOk && c1Ok && c2Ok;
-
-    // 6. Deploy CRM6.5 Hybrid WaitableTimer + PAUSE LoopB Pacer Cave (x64, NO Present hook)
-    if (rLoopB && iat.pQpcRva && iat.pSleepRva) {
-        LARGE_INTEGER qf{}, qn{};
-        QueryPerformanceFrequency(&qf);
-        QueryPerformanceCounter(&qn);
-        uint64_t ticks = static_cast<uint64_t>(qf.QuadPart) / targetFps;
-        uint64_t initLeaseQpc = proof.computeInitialLeaseQpc(static_cast<uint64_t>(qn.QuadPart),
-                                                             static_cast<uint64_t>(qf.QuadPart));
-
-        if (rPresentBuf) {
-            uint8_t pb[6]{};
-            if (ReadMem(hp, base + rPresentBuf, pb, 6) && pb[0] == 0xE8 && pb[5] == 0x90) {
-                static constexpr uint8_t origPres[6] = { 0x45, 0x33, 0xC0, 0xFF, 0x50, 0x40 };
-                PatchVerified(hp, base, rPresentBuf, origPres, 6, nullptr);
-            }
-        }
-
-        uint8_t curCall[6]{};
-        ReadMem(hp, base + rLoopB, curCall, 6);
-        uintptr_t existingCave = 0;
-        uintptr_t legacyCave = 0;
-        bool legacyIsCrm6 = false;
-        if (curCall[0] == 0xE8) {
-            int32_t rel = *reinterpret_cast<int32_t*>(curCall + 1);
-            uintptr_t cand = base + rLoopB + 5 + static_cast<int64_t>(rel);
-            uint32_t mag = 0;
-            if (cand >= kCaveCodeOffset && ReadMem(hp, cand - kCaveCodeOffset, &mag, 4) && mag == caveMagic) {
-                existingCave = cand - kCaveCodeOffset;
-            }
-            if (!existingCave && cand >= 0x80 && ReadMem(hp, cand - 0x80, &mag, 4)) {
-                if (mag == kCaveMagicCrm65 || mag == kCaveMagicCrm64 || mag == kCaveMagicCrm63 ||
-                    mag == kCaveMagicCrm62 || mag == kCaveMagicCrm61 || mag == kCaveMagicCrm6) {
-                    legacyCave = cand - 0x80;
-                    legacyIsCrm6 = true;
-                }
-            }
-            if (!existingCave && !legacyCave && cand >= 0x60 && ReadMem(hp, cand - 0x60, &mag, 4) &&
-                (mag == kCaveMagicCrm5 || mag == kCaveMagicV24 || mag == kCaveMagicCrm4)) {
-                legacyCave = cand - 0x60;
-            }
-        }
-
-        bool forceSpin = (sess && sess->forceSpinPacer);
-        if (existingCave) {
-            uint32_t newFps = targetFps;
-            SIZE_T bw = 0;
-            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x04), &newFps, 4, &bw);
-            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x08), &ticks, 8, &bw);
-            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x50), &initLeaseQpc, 8, &bw);
-            uint64_t curH = 0;
-            if (ReadMem(hp, existingCave + 0x58, &curH, 8)) {
-                if (forceSpin && curH != 0) {
-                    uint64_t z = 0;
-                    WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &z, 8, &bw);
-                } else if (!forceSpin && curH == 0) {
-                    uint64_t newH = CreateHighResRemoteTimer(hp);
-                    if (newH) WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x58), &newH, 8, &bw);
-                }
-            }
-            if (sess) sess->caveBase = existingCave;
-            ++report.okCount;
-            report.pacerOk = true;
-        } else if (legacyCave || (curCall[0] == 0xFF && curCall[1] == 0x15)) {
-            uintptr_t caveBase = AllocNearModule(hp, base + rLoopB, kCaveTotalSize);
-            if (!caveBase) {
-                ++report.failCount;
-            } else {
-                Crm6TimerBindings tb = PrepareCrm6Timers(hp, targetPid, true, static_cast<uint64_t>(qf.QuadPart), forceSpin);
-                auto cave = BuildX64Cave(targetFps, ticks, base + iat.pQpcRva, base + iat.pSleepRva, tb, 0u, proof);
-                if (cave.size() < kCaveCodeOffset + 0x400) {
-                    VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
-                    ++report.failCount;
-                } else {
-                    memcpy(cave.data() + 0x50, &initLeaseQpc, 8);
-                    SIZE_T bw = 0;
-                    DWORD oldCodeProt = 0;
-                    if (!WriteProcessMemory(hp, reinterpret_cast<LPVOID>(caveBase), cave.data(), cave.size(), &bw) ||
-                        bw != cave.size() ||
-                        !VirtualProtectEx(hp, reinterpret_cast<LPVOID>(caveBase + kCaveCodeOffset), 0x1000, PAGE_EXECUTE_READ, &oldCodeProt)) {
-                        VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
-                        ++report.failCount;
-                    } else {
-                        FlushInstructionCache(hp, reinterpret_cast<LPCVOID>(caveBase + kCaveCodeOffset), 0x1000);
-                        if (sess) sess->caveBase = caveBase;
-                        int64_t rel64 = static_cast<int64_t>(caveBase + kCaveCodeOffset) - static_cast<int64_t>(base + rLoopB + 5);
-                        if (rel64 < INT32_MIN || rel64 > INT32_MAX) {
-                            VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
-                            ++report.failCount;
-                        } else {
-                            int32_t rel32 = static_cast<int32_t>(rel64);
-                            uint8_t hook[6] = { 0xE8, 0, 0, 0, 0, 0x90 };
-                            memcpy(hook + 1, &rel32, 4);
-                            report.pacerOk = ApplyPatchLogged(hp, base, rLoopB, hook, 6, report, sess);
-                            if (report.pacerOk && legacyCave) {
-                                uint64_t zeroTicks = 0;
-                                WriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x08), &zeroTicks, 8, &bw);
-                                if (legacyIsCrm6) {
-                                    uint32_t zeroPres = 0;
-                                    WriteProcessMemory(hp, reinterpret_cast<LPVOID>(legacyCave + 0x60), &zeroPres, 4, &bw);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            ++report.failCount;
-        }
-    } else {
-        ++report.failCount;
-    }
 
     return report.okCount > 0 && report.failCount == 0;
 }

@@ -37,7 +37,10 @@
    (Optional: you can also paste your CR1M-XXXX-XXXX-XXXX key into a file named
    license.key right next to CR1M Pro.exe to activate automatically on launch.)
 5. You can also paste your CR1M-XXXX-XXXX-XXXX key live mid game during your
-   15 minute Free Test Drive to unlock immediately with zero frame interruption.
+   15 minute Free Test Drive (or after it ends) using this exact same
+   CR1M Pro.exe (no separate download is needed). If your Test Drive ends mid
+   match, Blitz stays safely playable at stock 60 FPS and you can press [R] in
+   the restarted window anytime to relaunch Blitz cleanly in stock vanilla mode.
 6. Every launch after first activation verifies your RSA 2048 receipt locally
    and works even when offline. (When online, CR1M Pro runs a quick read-only
    check for signed updates and license status; pass --no-ota to skip update
@@ -72,5 +75,5 @@ Check for the latest release, recover a lost license key, or get setup help
 anytime at https://cr1m.net/test-drive or contact support@cr1m.net.
 
 ================================================================================
-                        CR1M Pro Mod v2.6 | Delivered by CR1M
+                        CR1M Pro Mod v2.6.1 | Delivered by CR1M
 ================================================================================

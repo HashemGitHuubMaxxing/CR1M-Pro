@@ -20,6 +20,7 @@ namespace cr1m {
 namespace {
 
 CRITICAL_SECTION gCtrlCs{};
+CRITICAL_SECTION gHttpCs{};
 bool             gCtrlCsInit = false;
 ModSessionState* gWatchSess  = nullptr;
 AuthSession*     gWatchAuth  = nullptr;
@@ -30,48 +31,130 @@ uint64_t         gWatchStartMs = 0;
 LARGE_INTEGER    gWatchStartQpc{};
 uint64_t         gWatchQpcFreq = 1;
 uint64_t         gWatchStartWall = 0;
-std::atomic<bool> gBgSyncInFlight{ false };
+
+PersistentHttpsClient gWatchHttp;
+std::atomic<bool>     gCtrlAbortRequested{ false };
+std::atomic<uint64_t> gWatchServerFloorUsed{ 0 };
+
+std::atomic<bool>     gBgSyncInFlight{ false };
+std::atomic<bool>     gBgSyncHasResult{ false };
+std::atomic<bool>     gBgSyncOk{ false };
+std::atomic<bool>     gBgSyncExpired{ false };
+std::atomic<uint64_t> gBgSyncUsed{ 0 };
 
 struct BgTrialSyncPayload {
-    HwidBundle hb;
-    uint64_t   usedSeconds = 0;
+    HwidBundle  hb;
+    std::string sessionId;
+    uint64_t    usedSeconds = 0;
 };
 
 DWORD WINAPI BgTrialSyncThreadProc(LPVOID param) {
     auto* payload = static_cast<BgTrialSyncPayload*>(param);
     if (payload) {
-        SyncServerTrialUsage(payload->hb, payload->usedSeconds, 2000, 2500);
+        ServerTrialStatus st{};
+        bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+        if (lockedHttp) {
+            st = SyncServerTrialUsageEx(payload->hb, payload->sessionId, payload->usedSeconds,
+                                        false, &gWatchHttp, 2000, 2500);
+            LeaveCriticalSection(&gHttpCs);
+        } else {
+            st = SyncServerTrialUsageEx(payload->hb, payload->sessionId, payload->usedSeconds,
+                                        false, nullptr, 2000, 2500);
+        }
+        gBgSyncOk.store(st.networkOk, std::memory_order_relaxed);
+        gBgSyncUsed.store(st.usedSeconds, std::memory_order_relaxed);
+        gBgSyncExpired.store(st.expired, std::memory_order_relaxed);
+        gBgSyncHasResult.store(true, std::memory_order_release);
         delete payload;
     }
-    gBgSyncInFlight.store(false);
+    gBgSyncInFlight.store(false, std::memory_order_release);
     return 0;
 }
 
-void TriggerAsyncTrialSync(const HwidBundle& hb, uint64_t usedSeconds) {
+void TriggerAsyncTrialSync(const HwidBundle& hb, const std::string& sessionId, uint64_t usedSeconds) {
     bool expected = false;
     if (!gBgSyncInFlight.compare_exchange_strong(expected, true)) return;
-    auto* payload = new BgTrialSyncPayload{ hb, usedSeconds };
+    auto* payload = new BgTrialSyncPayload{ hb, sessionId, usedSeconds };
     HANDLE ht = CreateThread(NULL, 0, BgTrialSyncThreadProc, payload, 0, NULL);
     if (ht) {
         CloseHandle(ht);
     } else {
         delete payload;
-        gBgSyncInFlight.store(false);
+        gBgSyncInFlight.store(false, std::memory_order_release);
+    }
+}
+
+void UnlockCaveToUnlimitedLive(const ModSessionState& sess, uint32_t targetFps, uint64_t qpcFreq) {
+    if (!sess.hProc || WaitForSingleObject(sess.hProc, 0) != WAIT_TIMEOUT) return;
+    if (sess.caveBase) {
+        uint64_t zeroLease = 0ULL;
+        uint32_t zeroExp = 0u;
+        uint64_t ticks = (targetFps > 0 && qpcFreq > 0) ? (qpcFreq / targetFps) : 0ULL;
+        uint32_t zeroSnap = 0u; // 0.0f
+        SIZE_T bw = 0;
+        // 1. Disarm lease FIRST so no new frame can enter lb_lexp, then wait 20ms lock-free for any in-flight lb_lexp to exit.
+        WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &zeroLease, 8, &bw);
+        Sleep(20);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &zeroLease, 8, &bw);
+            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x1C), &zeroExp, 4, &bw);
+            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x04), &targetFps, 4, &bw);
+            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x08), &ticks, 8, &bw);
+            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x80), &zeroSnap, 4, &bw);
+            uint32_t chkExp = 1u;
+            uint64_t chkTicks = 0ULL;
+            if (ReadMem(sess.hProc, sess.caveBase + 0x1C, &chkExp, 4) &&
+                ReadMem(sess.hProc, sess.caveBase + 0x08, &chkTicks, 8) &&
+                chkExp == 0u && (ticks == 0ULL || chkTicks == ticks)) {
+                break;
+            }
+            Sleep(20);
+        }
+    }
+    if (sess.fpsLimRva) {
+        SIZE_T bw = 0;
+        WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.baseAddr + sess.fpsLimRva), &targetFps, 4, &bw);
     }
 }
 
 } // namespace
 
+PersistentHttpsClient& GetWatchdogHttpClient() {
+    return gWatchHttp;
+}
+
 void InitWatchdogCtrlLock() {
     if (!gCtrlCsInit) {
         InitializeCriticalSection(&gCtrlCs);
+        InitializeCriticalSection(&gHttpCs);
         gCtrlCsInit = true;
     }
+}
+
+void ArmTrialCloseRevert(ModSessionState* sess, AuthSession* auth, AuthProof* proof) {
+    if (gCtrlCsInit) EnterCriticalSection(&gCtrlCs);
+    gWatchSess = sess;
+    gWatchAuth = auth;
+    gWatchProof = proof;
+    gPendingRevertOnClose = (sess != nullptr);
+    if (gCtrlCsInit) LeaveCriticalSection(&gCtrlCs);
+}
+
+void DisarmTrialCloseRevert() {
+    if (gCtrlCsInit) EnterCriticalSection(&gCtrlCs);
+    gPendingRevertOnClose = false;
+    if (!gWatchActive) {
+        gWatchSess = nullptr;
+        gWatchAuth = nullptr;
+        gWatchProof = nullptr;
+    }
+    if (gCtrlCsInit) LeaveCriticalSection(&gCtrlCs);
 }
 
 BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
     if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT ||
         ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_SHUTDOWN_EVENT) {
+        gCtrlAbortRequested.store(true, std::memory_order_release);
         if (gCtrlCsInit) EnterCriticalSection(&gCtrlCs);
         if (gWatchActive && gWatchSess && gWatchAuth) {
             uint64_t tickElapsed = (GetTickCount64() - gWatchStartMs) / 1000ULL;
@@ -83,28 +166,56 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
             uint64_t curWall = GetUnixUtcSeconds();
             uint64_t wallElapsed = (gWatchStartWall > 0 && curWall >= gWatchStartWall) ? (curWall - gWatchStartWall) : 0ULL;
             uint64_t elapsed = std::max<uint64_t>(std::max<uint64_t>(tickElapsed, qpcElapsed), wallElapsed);
-            uint64_t finalUsed = std::min<uint64_t>(TRIAL_BUDGET_SECONDS, gWatchAuth->trialUsedSec + elapsed);
+            uint64_t floorUsed = gWatchServerFloorUsed.load(std::memory_order_relaxed);
+            uint64_t finalUsed = std::min<uint64_t>(TRIAL_BUDGET_SECONDS,
+                                                    std::max<uint64_t>(gWatchAuth->trialUsedSec + elapsed, floorUsed));
 
-            // Revert game patches & save local state FIRST (<35ms) before network sync so
-            // Windows' 5-second CTRL_CLOSE_EVENT timeout can never interrupt clean rollback.
-            if (gWatchProof) gWatchProof->revoke();
-            RevertModEffects(*gWatchSess);
+            // Strict sub-second shutdown sequence inside Windows' 5s CTRL_CLOSE_EVENT budget:
+            // (1) <1ms local save, (2) <5ms fast patch/cave revert, (3) ~50ms warm-TLS clean close (`end: true`).
             SaveLocalTrialUsedSeconds(gWatchAuth->trialKeyId, finalUsed);
-            SyncServerTrialUsage(gWatchAuth->hb, finalUsed, 1000, 1200);
+            if (gWatchProof) gWatchProof->revoke();
+            RevertModEffects(*gWatchSess, true);
+
+            bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+            if (lockedHttp) {
+                SyncServerTrialUsageEx(gWatchAuth->hb, gWatchAuth->trialSessionId, finalUsed,
+                                       true, &gWatchHttp, 600, 700);
+                gWatchHttp.close();
+                LeaveCriticalSection(&gHttpCs);
+            } else {
+                SyncServerTrialUsageEx(gWatchAuth->hb, gWatchAuth->trialSessionId, finalUsed,
+                                       true, nullptr, 600, 700);
+            }
+
             gWatchActive = false;
             gPendingRevertOnClose = false;
         } else if (gPendingRevertOnClose && gWatchSess) {
             if (gWatchProof) gWatchProof->revoke();
-            RevertModEffects(*gWatchSess);
+            RevertModEffects(*gWatchSess, true);
+            if (gWatchAuth && !gWatchAuth->trialSessionId.empty()) {
+                bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+                if (lockedHttp) {
+                    SyncServerTrialUsageEx(gWatchAuth->hb, gWatchAuth->trialSessionId, gWatchAuth->trialUsedSec,
+                                           true, &gWatchHttp, 600, 700);
+                    gWatchHttp.close();
+                    LeaveCriticalSection(&gHttpCs);
+                } else {
+                    SyncServerTrialUsageEx(gWatchAuth->hb, gWatchAuth->trialSessionId, gWatchAuth->trialUsedSec,
+                                           true, nullptr, 600, 700);
+                }
+            }
             gPendingRevertOnClose = false;
         }
         if (gCtrlCsInit) LeaveCriticalSection(&gCtrlCs);
-        timeEndPeriod(1);
+        ReleaseHighResTimerPeriod();
+        SetThreadExecutionState(ES_CONTINUOUS);
+        ExitProcess(0);
+        return TRUE;
     }
     return FALSE;
 }
 
-void RunLiveTrialWatchdog(AuthSession& auth,
+bool RunLiveTrialWatchdog(AuthSession& auth,
                           ModSessionState& sess,
                           AuthProof& proof,
                           const std::vector<uint8_t>& txtBuf,
@@ -120,32 +231,44 @@ void RunLiveTrialWatchdog(AuthSession& auth,
     LARGE_INTEGER watchStartQpc{};
     QueryPerformanceCounter(&watchStartQpc);
     uint64_t watchStartWall = GetUnixUtcSeconds();
+    uint64_t startMs = GetTickCount64();
 
     EnterCriticalSection(&gCtrlCs);
     gWatchSess      = &sess;
     gWatchAuth      = &auth;
     gWatchProof     = &proof;
-    gWatchStartMs   = GetTickCount64();
+    gWatchStartMs   = startMs;
     gWatchStartQpc  = watchStartQpc;
     gWatchQpcFreq   = qpcFreq;
     gWatchStartWall = watchStartWall;
+    gWatchServerFloorUsed.store(auth.trialUsedSec, std::memory_order_relaxed);
+    gBgSyncHasResult.store(false, std::memory_order_relaxed);
     gWatchActive    = true;
     LeaveCriticalSection(&gCtrlCs);
 
     uint64_t lastLocalSaveElapsed = 0;
-    uint64_t nextServerSyncElapsed = 60ULL;
+    uint64_t nextServerSyncElapsed = 15ULL;
     uint64_t lastLeaseElapsed = 0;
     uint64_t lastShownRem = UINT64_MAX;
+    uint64_t lastServerOkMs = startMs;
+    uint64_t serverFloorUsed = auth.trialUsedSec;
     bool expiredOrTampered = false;
-    bool activateNow = false;
+    bool offlinePaused = false;
+    bool keyPromptOpen = false;
     std::string typedKeyBuf;
-    std::string directSubmittedKey;
     HANDLE hStdin = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     COORD timerOrigin{};
     bool hasTimerOrigin = false;
+    std::string licDir = GetAppDataBaseDir();
+    std::string licPath = licDir + "\\license.key";
 
     while (true) {
+        if (gCtrlAbortRequested.load(std::memory_order_acquire)) {
+            // ConsoleCtrlHandler owns revert, end:true sync, and ExitProcess(0).
+            // Park cleanly so main() cannot close hProc or destroy sess/auth/gWatchHttp prematurely.
+            for (;;) Sleep(100);
+        }
         if (WaitForSingleObject(sess.hProc, 0) != WAIT_TIMEOUT) {
             SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
             ConPrint(TR("\n\n  [!] Game process exited. Saving Test Drive progress...\n",
@@ -153,7 +276,8 @@ void RunLiveTrialWatchdog(AuthSession& auth,
             break;
         }
 
-        uint64_t tickElapsed = (GetTickCount64() - gWatchStartMs) / 1000ULL;
+        uint64_t nowMs = GetTickCount64();
+        uint64_t tickElapsed = (nowMs - startMs) / 1000ULL;
         LARGE_INTEGER nowQpc{};
         QueryPerformanceCounter(&nowQpc);
         uint64_t qpcElapsed = (nowQpc.QuadPart >= watchStartQpc.QuadPart)
@@ -161,12 +285,34 @@ void RunLiveTrialWatchdog(AuthSession& auth,
             : 0ULL;
 
         // Monotonic hardware timers (GetTickCount64 + QPC) cannot be rolled back via system clock.
-        // Local wall elapsed catches sleep/hibernation without false-positives on NTP clock steps.
         uint64_t curWall = GetUnixUtcSeconds();
         uint64_t wallElapsed = (curWall >= watchStartWall) ? (curWall - watchStartWall) : 0ULL;
         uint64_t elapsed = std::max<uint64_t>(std::max<uint64_t>(tickElapsed, qpcElapsed), wallElapsed);
-        uint64_t usedNow = auth.trialUsedSec + elapsed;
 
+        if (gBgSyncHasResult.exchange(false, std::memory_order_acquire)) {
+            if (gBgSyncOk.load(std::memory_order_relaxed)) {
+                lastServerOkMs = nowMs;
+                uint64_t srvUsed = gBgSyncUsed.load(std::memory_order_relaxed);
+                if (srvUsed > serverFloorUsed) {
+                    serverFloorUsed = srvUsed;
+                    gWatchServerFloorUsed.store(serverFloorUsed, std::memory_order_relaxed);
+                }
+                if (gBgSyncExpired.load(std::memory_order_relaxed) || serverFloorUsed >= TRIAL_BUDGET_SECONDS) {
+                    expiredOrTampered = true;
+                    break;
+                }
+            } else {
+                // Retry faster (30s) when a heartbeat fails
+                nextServerSyncElapsed = std::min<uint64_t>(nextServerSyncElapsed, elapsed + 30ULL);
+            }
+        }
+
+        if (nowMs >= lastServerOkMs && (nowMs - lastServerOkMs) >= 180000ULL) {
+            offlinePaused = true;
+            break;
+        }
+
+        uint64_t usedNow = std::max<uint64_t>(auth.trialUsedSec + elapsed, serverFloorUsed);
         if (usedNow >= TRIAL_BUDGET_SECONDS) {
             usedNow = TRIAL_BUDGET_SECONDS;
             expiredOrTampered = true;
@@ -179,27 +325,27 @@ void RunLiveTrialWatchdog(AuthSession& auth,
             LARGE_INTEGER leaseQn{};
             QueryPerformanceCounter(&leaseQn);
             uint64_t leaseSec = std::min<uint64_t>(12ULL, rem + 1ULL);
-            uint64_t leaseQpc = static_cast<uint64_t>(leaseQn.QuadPart) + leaseSec * static_cast<uint64_t>(leaseQf.QuadPart);
+            uint64_t leaseQpc = static_cast<uint64_t>(leaseQn.QuadPart) + leaseSec * qpcFreq;
             SIZE_T bw = 0;
             WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &leaseQpc, 8, &bw);
         }
 
-        if (elapsed >= lastLocalSaveElapsed + 15ULL) {
+        if (elapsed >= lastLocalSaveElapsed + 5ULL) {
             lastLocalSaveElapsed = elapsed;
             SaveLocalTrialUsedSeconds(auth.trialKeyId, usedNow);
         }
         if (elapsed >= nextServerSyncElapsed) {
-            nextServerSyncElapsed = elapsed + 120ULL;
-            TriggerAsyncTrialSync(auth.hb, usedNow);
+            nextServerSyncElapsed = elapsed + 45ULL;
+            TriggerAsyncTrialSync(auth.hb, auth.trialSessionId, usedNow);
         }
 
-        if (rem != lastShownRem && typedKeyBuf.empty()) {
+        if (rem != lastShownRem && !keyPromptOpen && typedKeyBuf.empty()) {
             std::ostringstream os;
             os << TR("  Time remaining for your trial : ", "  \xD0\x9E\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x88\xD0\xB5\xD0\xB5\xD1\x81\xD1\x8F \xD0\xB2\xD1\x80\xD0\xB5\xD0\xBC\xD1\x8F \xD1\x82\xD0\xB5\xD1\x81\xD1\x82-\xD0\xB4\xD1\x80\xD0\xB0\xD0\xB9\xD0\xB2\xD0\xB0 : ")
                << std::setw(2) << std::setfill('0') << (rem / 60) << ":"
                << std::setw(2) << std::setfill('0') << (rem % 60)
-               << TR(" OR enter your license key (from the website) to fully unlock",
-                     " \xD0\x98\xD0\x9B\xD0\x98 \xD0\xB2\xD0\xB2\xD0\xB5\xD0\xB4\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 (\xD1\x81 \xD1\x81\xD0\xB0\xD0\xB9\xD1\x82\xD0\xB0) \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBF\xD0\xBE\xD0\xBB\xD0\xBD\xD0\xBE\xD0\xB9 \xD1\x80\xD0\xB0\xD0\xB7\xD0\xB1\xD0\xBB\xD0\xBE\xD0\xBA\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xBA\xD0\xB8");
+               << TR(" OR paste your license key here to unlock instantly",
+                     " \xD0\x98\xD0\x9B\xD0\x98 \xD0\xB2\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD1\x81\xD1\x8E\xD0\xB4\xD0\xB0 \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBC\xD0\xB3\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB5\xD0\xBD\xD0\xBD\xD0\xBE\xD0\xB9 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB0\xD1\x86\xD0\xB8\xD0\xB8");
             std::string msg = os.str();
 
             if (IsInteractiveStdout()) {
@@ -229,7 +375,9 @@ void RunLiveTrialWatchdog(AuthSession& auth,
             lastShownRem = rem;
         }
 
+        // Non-pausing inline key entry: timer, lease renewal, and heartbeats NEVER stop while typing!
         if (!nonInteractive && hStdin != INVALID_HANDLE_VALUE) {
+            bool submitInlineKey = false;
             DWORD evCount = 0;
             while (GetNumberOfConsoleInputEvents(hStdin, &evCount) && evCount > 0) {
                 INPUT_RECORD ir{};
@@ -241,16 +389,20 @@ void RunLiveTrialWatchdog(AuthSession& auth,
 
                 if (ch == L'\r' || ch == L'\n') {
                     if (!typedKeyBuf.empty()) {
-                        std::string cand = StripWhitespace(typedKeyBuf);
-                        if (cand.size() == 1 && (cand[0] == 'k' || cand[0] == 'K')) cand.clear();
-                        directSubmittedKey = cand;
+                        submitInlineKey = true;
+                        break;
                     }
-                    activateNow = true;
-                    break;
+                    if (!keyPromptOpen) {
+                        keyPromptOpen = true;
+                        ConPrint(TR("\n\n  License Key (ESC to cancel): ",
+                                    "\n\n  \xD0\x9A\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 (ESC \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBE\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD1\x8B): "));
+                    }
+                    continue;
                 }
                 if (vk == VK_ESCAPE) {
-                    if (!typedKeyBuf.empty()) {
+                    if (keyPromptOpen || !typedKeyBuf.empty()) {
                         typedKeyBuf.clear();
+                        keyPromptOpen = false;
                         ConPrint("\n");
                         hasTimerOrigin = false;
                         lastShownRem = UINT64_MAX;
@@ -261,11 +413,6 @@ void RunLiveTrialWatchdog(AuthSession& auth,
                     if (!typedKeyBuf.empty()) {
                         typedKeyBuf.pop_back();
                         ConPrint("\b \b");
-                        if (typedKeyBuf.empty()) {
-                            ConPrint("\n");
-                            hasTimerOrigin = false;
-                            lastShownRem = UINT64_MAX;
-                        }
                     }
                     continue;
                 }
@@ -284,24 +431,90 @@ void RunLiveTrialWatchdog(AuthSession& auth,
                         }
                     }
                 }
-                if (typedKeyBuf.empty() && !morePrintable &&
+                if (!keyPromptOpen && typedKeyBuf.empty() && !morePrintable &&
                     (vk == 'K' || ch == L'k' || ch == L'K' || ch == L'\x041B' || ch == L'\x043B')) {
-                    activateNow = true;
-                    break;
+                    keyPromptOpen = true;
+                    ConPrint(TR("\n\n  License Key (ESC to cancel): ",
+                                "\n\n  \xD0\x9A\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 (ESC \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBE\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD1\x8B): "));
+                    continue;
                 }
                 if ((ch >= 0x20 && ch <= 0x7E) ||
                     (ch >= 0x2010 && ch <= 0x2015) || ch == 0x2212) {
                     char outCh = (ch >= 0x20 && ch <= 0x7E) ? static_cast<char>(ch) : '-';
-                    if (typedKeyBuf.empty()) {
+                    if (!keyPromptOpen && typedKeyBuf.empty()) {
+                        keyPromptOpen = true;
                         ConPrint(TR("\n\n  License Key: ", "\n\n  \xD0\x9A\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8: "));
                     }
-                    typedKeyBuf.push_back(outCh);
-                    ConPrint(std::string(1, outCh));
+                    if (typedKeyBuf.size() < 96) {
+                        typedKeyBuf.push_back(outCh);
+                        ConPrint(std::string(1, outCh));
+                    }
                 }
             }
-            if (activateNow) {
+
+            if (submitInlineKey) {
+                ConPrint("\n");
+                std::string rawCand = Trim(typedKeyBuf);
+                typedKeyBuf.clear();
+                keyPromptOpen = false;
                 FlushConsoleInputBuffer(hStdin);
-                break;
+
+                std::string up = ToUpperAscii(rawCand);
+                if (!rawCand.empty() && up != "EXIT" &&
+                    rawCand != "\xD0\x92\xD0\xAB\xD0\xA5\xD0\x9E\xD0\x94" &&
+                    rawCand != "\xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4") {
+                    std::string normKey = NormalizeLicenseKeyPaste(rawCand);
+                    if (!IsValidLicenseKeyFormat(normKey)) {
+                        PrintActivationError(ActivateStatus::InvalidFormat);
+                    } else if (!auth.hb.spoof.hasPurchaseWarning() || ConfirmSpooferBeforeBind(auth.hb, nonInteractive)) {
+                        ConPrint(TR("  [*] Activating license key online...\n",
+                                    "  [*] \xD0\x90\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB0\xD1\x86\xD0\xB8\xD1\x8F \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD...\n"));
+                        std::string activeKey;
+                        std::optional<AuthProof> newProof;
+                        ActivateStatus st = ActivateLicenseKeyOnline(auth.hb, normKey, licDir, licPath, activeKey, newProof);
+                        if (st == ActivateStatus::Ok && newProof) {
+                            EnterCriticalSection(&gCtrlCs);
+                            gWatchActive = false;
+                            gPendingRevertOnClose = false;
+                            gWatchSess  = nullptr;
+                            gWatchAuth  = nullptr;
+                            gWatchProof = nullptr;
+                            LeaveCriticalSection(&gCtrlCs);
+
+                            UnlockCaveToUnlimitedLive(sess, targetFps, qpcFreq);
+                            SaveLocalTrialUsedSeconds(auth.trialKeyId, usedNow);
+                            {
+                                bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+                                if (lockedHttp) {
+                                    SyncServerTrialUsageEx(auth.hb, auth.trialSessionId, usedNow,
+                                                           true, &gWatchHttp, 1000, 1200);
+                                    gWatchHttp.close();
+                                    LeaveCriticalSection(&gHttpCs);
+                                } else {
+                                    SyncServerTrialUsageEx(auth.hb, auth.trialSessionId, usedNow,
+                                                           true, nullptr, 1000, 1200);
+                                }
+                            }
+
+                            proof = std::move(*newProof);
+                            auth.trialActive = false;
+                            auth.licensed = true;
+                            auth.licenseKey = activeKey;
+                            sess.isTrialSession = false;
+                            SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+                            ConPrint(TR("  [OK] License activated & bound to this PC (",
+                                        "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xB8 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD1\x8F\xD0\xB7\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBA \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC\xD1\x83 \xD0\x9F\xD0\x9A (") +
+                                     MaskLicenseKeyForDisplay(activeKey) + ")!\n");
+                            ConPrint(TR("  [OK] Upgraded live to Unlimited License (zero frame interruption).\n\n",
+                                        "  [OK] \xD0\x91\xD0\xB5\xD0\xB7\xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82\xD0\xBD\xD0\xB0\xD1\x8F \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBD\xD0\xB0 \xD0\xBB\xD0\xB5\xD1\x82\xD1\x83 (\xD0\xB1\xD0\xB5\xD0\xB7 \xD1\x80\xD0\xB0\xD0\xB7\xD1\x80\xD1\x8B\xD0\xB2\xD0\xB0 \xD0\xBA\xD0\xB0\xD0\xB4\xD1\x80\xD0\xBE\xD0\xB2).\n\n"));
+                            SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+                            return false;
+                        }
+                        PrintActivationError(st);
+                    }
+                }
+                hasTimerOrigin = false;
+                lastShownRem = UINT64_MAX;
             }
         }
         Sleep(250);
@@ -310,7 +523,7 @@ void RunLiveTrialWatchdog(AuthSession& auth,
     SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
 
     EnterCriticalSection(&gCtrlCs);
-    uint64_t finalTickElapsed = (GetTickCount64() - gWatchStartMs) / 1000ULL;
+    uint64_t finalTickElapsed = (GetTickCount64() - startMs) / 1000ULL;
     LARGE_INTEGER finalQpc{};
     QueryPerformanceCounter(&finalQpc);
     uint64_t finalQpcElapsed = (finalQpc.QuadPart >= watchStartQpc.QuadPart)
@@ -321,60 +534,53 @@ void RunLiveTrialWatchdog(AuthSession& auth,
     uint64_t finalElapsed = std::max<uint64_t>(std::max<uint64_t>(finalTickElapsed, finalQpcElapsed), finalWallElapsed);
     uint64_t finalUsed = expiredOrTampered
         ? TRIAL_BUDGET_SECONDS
-        : std::min<uint64_t>(TRIAL_BUDGET_SECONDS, auth.trialUsedSec + finalElapsed);
+        : std::min<uint64_t>(TRIAL_BUDGET_SECONDS, std::max<uint64_t>(auth.trialUsedSec + finalElapsed, serverFloorUsed));
 
-    if (expiredOrTampered) {
-        proof.revoke();
-        gWatchActive = false;
-        gPendingRevertOnClose = false;
-        RevertModEffects(sess);
-        gWatchSess  = nullptr;
-        gWatchAuth  = nullptr;
-        gWatchProof = nullptr;
-    } else {
-        gWatchActive = false;
-        gPendingRevertOnClose = (activateNow && !nonInteractive);
-        if (!gPendingRevertOnClose) {
-            gWatchSess  = nullptr;
-            gWatchAuth  = nullptr;
-            gWatchProof = nullptr;
+    proof.revoke();
+    gWatchActive = false;
+    gPendingRevertOnClose = false;
+    RevertModEffects(sess);
+    gWatchSess  = nullptr;
+    gWatchAuth  = nullptr;
+    gWatchProof = nullptr;
+    SaveLocalTrialUsedSeconds(auth.trialKeyId, finalUsed);
+    {
+        bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+        if (lockedHttp) {
+            SyncServerTrialUsageEx(auth.hb, auth.trialSessionId, finalUsed, true, &gWatchHttp, 1500, 2000);
+            gWatchHttp.close();
+            LeaveCriticalSection(&gHttpCs);
+        } else {
+            SyncServerTrialUsageEx(auth.hb, auth.trialSessionId, finalUsed, true, nullptr, 1500, 2000);
         }
     }
-    SaveLocalTrialUsedSeconds(auth.trialKeyId, finalUsed);
-    SyncServerTrialUsage(auth.hb, finalUsed, 2000, 2500);
     LeaveCriticalSection(&gCtrlCs);
 
-    if (activateNow || expiredOrTampered) {
-        if (expiredOrTampered) {
-            Beep(750, 220);
-            HWND hCon = GetConsoleWindow();
-            if (hCon) { ShowWindow(hCon, SW_RESTORE); SetForegroundWindow(hCon); }
-            SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
-            ConPrint(TR("\n\n  [!] 15-MINUTE TEST DRIVE ENDED - ALL MOD EFFECTS STOPPED IN RUNNING GAME.\n",
-                        "\n\n  [!] 15-\xD0\x9C\xD0\x98\xD0\x9D\xD0\xA3\xD0\xA2\xD0\x9D\xD0\xAB\xD0\x99 \xD0\xA2\xD0\x95\xD0\xA1\xD0\xA2-\xD0\x94\xD0\xA0\xD0\x90\xD0\x99\xD0\x92 \xD0\x97\xD0\x90\xD0\x92\xD0\x95\xD0\xA0\xD0\xA8\xD0\x81\xD0\x9D \xE2\x80\x94 \xD0\x92\xD0\xA1\xD0\x95 \xD0\xAD\xD0\xA4\xD0\xA4\xD0\x95\xD0\x9A\xD0\xA2\xD0\xAB \xD0\x9E\xD0\xA2\xD0\x9A\xD0\x9B\xD0\xAE\xD0\xA7\xD0\x95\xD0\x9D\xD0\xAB \xD0\x92 \xD0\x98\xD0\x93\xD0\xA0\xD0\x95.\n"));
-            SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
-        } else if (directSubmittedKey.empty()) {
-            ConPrint(TR("\n\n  [*] LICENSE ACTIVATION (https://cr1m.net/test-drive)\n",
-                        "\n\n  [*] \xD0\x90\xD0\x9A\xD0\xA2\xD0\x98\xD0\x92\xD0\x90\xD0\xA6\xD0\x98\xD0\xAF \xD0\x9B\xD0\x98\xD0\xA6\xD0\x95\xD0\x9D\xD0\x97\xD0\x98\xD0\x98 (https://cr1m.net/test-drive)\n"));
-        } else {
-            ConPrint("\n\n");
+    if (expiredOrTampered) {
+        Beep(750, 220);
+        if (!nonInteractive) {
+            // Caller will close the game handle (never closing Blitz), release the single-instance mutex,
+            // spawn a completely fresh terminal showing the Trial Ended + purchase link screen, and exit.
+            return true;
         }
+        return false;
+    }
+
+    if (offlinePaused) {
+        SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+        ConPrint(TR("\n\n  [!] Connection to cr1m.net was lost for 3 minutes — Test Drive paused safely.\n"
+                    "      All temporary patches were reverted. Reconnect to resume, or paste a license key below.\n",
+                    "\n\n  [!] \xD0\xA1\xD0\xB2\xD1\x8F\xD0\xB7\xD1\x8C \xD1\x81 cr1m.net \xD0\xBF\xD0\xBE\xD1\x82\xD0\xB5\xD1\x80\xD1\x8F\xD0\xBD\xD0\xB0 \xD0\xB1\xD0\xBE\xD0\xBB\xD0\xB5\xD0\xB5 3 \xD0\xBC\xD0\xB8\xD0\xBD\xD1\x83\xD1\x82 \xE2\x80\x94 \xD1\x82\xD0\xB5\xD1\x81\xD1\x82-\xD0\xB4\xD1\x80\xD0\xB0\xD0\xB9\xD0\xB2 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD.\n"
+                    "      \xD0\x92\xD1\x81\xD0\xB5 \xD0\xB2\xD1\x80\xD0\xB5\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xBD\xD1\x8B\xD0\xB5 \xD0\xBF\xD0\xB0\xD1\x82\xD1\x87\xD0\xB8 \xD0\xBE\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB5\xD0\xBD\xD1\x8B. \xD0\x92\xD0\xBE\xD1\x81\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xB8\xD0\xBD\xD1\x82\xD0\xB5\xD1\x80\xD0\xBD\xD0\xB5\xD1\x82 \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87.\n"));
+        SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
 
         if (!nonInteractive) {
             bool gameAlive = (WaitForSingleObject(sess.hProc, 0) == WAIT_TIMEOUT);
-            bool unlocked = false;
-            std::string licDir = GetAppDataBaseDir();
-            std::string licPath = licDir + "\\license.key";
             while (true) {
                 std::string inKey;
-                if (!directSubmittedKey.empty()) {
-                    inKey = directSubmittedKey;
-                    directSubmittedKey.clear();
-                } else {
-                    ConPrint(TR("  Paste your CR1M-XXXX-XXXX-XXXX License Key (or type EXIT): ",
-                                "  \xD0\x92\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 CR1M-XXXX-XXXX-XXXX (\xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD0\xB2\xD0\xB5\xD0\xB4\xD0\xB8\xD1\x82\xD0\xB5 EXIT): "));
-                    if (!std::getline(std::cin, inKey)) break;
-                }
+                ConPrint(TR("  Paste your CR1M-XXXX-XXXX-XXXX License Key (or type EXIT): ",
+                            "  \xD0\x92\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 CR1M-XXXX-XXXX-XXXX (\xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD0\xB2\xD0\xB5\xD0\xB4\xD0\xB8\xD1\x82\xD0\xB5 EXIT): "));
+                if (!std::getline(std::cin, inKey)) break;
                 std::string trimmed = Trim(inKey);
                 if (trimmed.empty()) continue;
                 std::string up = ToUpperAscii(trimmed);
@@ -394,46 +600,31 @@ void RunLiveTrialWatchdog(AuthSession& auth,
                 std::optional<AuthProof> newProof;
                 ActivateStatus st = ActivateLicenseKeyOnline(auth.hb, normKey, licDir, licPath, activeKey, newProof);
                 if (st == ActivateStatus::Ok && newProof) {
-                    EnterCriticalSection(&gCtrlCs);
-                    gPendingRevertOnClose = false;
-                    gWatchSess  = nullptr;
-                    gWatchAuth  = nullptr;
-                    gWatchProof = nullptr;
-                    LeaveCriticalSection(&gCtrlCs);
                     proof = std::move(*newProof);
                     auth.trialActive = false;
                     auth.licensed = true;
                     auth.licenseKey = activeKey;
-                    unlocked = true;
+                    sess.isTrialSession = false;
                     SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
                     ConPrint(TR("  [OK] License activated & bound to this PC (",
                                 "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xB8 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD1\x8F\xD0\xB7\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBA \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC\xD1\x83 \xD0\x9F\xD0\x9A (") +
                              MaskLicenseKeyForDisplay(activeKey) + ")!\n");
                     if (gameAlive && WaitForSingleObject(sess.hProc, 0) == WAIT_TIMEOUT) {
-                        if (!expiredOrTampered) {
-                            if (sess.caveBase) {
-                                uint64_t zeroLease = 0ULL;
-                                SIZE_T bw = 0;
-                                WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &zeroLease, 8, &bw);
-                            }
-                            ConPrint(TR("  [OK] Upgraded live to Unlimited License (zero frame interruption).\n",
-                                        "  [OK] \xD0\x91\xD0\xB5\xD0\xB7\xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82\xD0\xBD\xD0\xB0\xD1\x8F \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBD\xD0\xB0 \xD0\xBB\xD0\xB5\xD1\x82\xD1\x83 (\xD0\xB1\xD0\xB5\xD0\xB7 \xD1\x80\xD0\xB0\xD0\xB7\xD1\x80\xD1\x8B\xD0\xB2\xD0\xB0 \xD0\xBA\xD0\xB0\xD0\xB4\xD1\x80\xD0\xBE\xD0\xB2).\n"));
-                        } else {
-                            ApplySystemPerformanceOptimizations(sess.hProc, sess.pid, &sess, allowSwapEffectUpgrade);
-                            PatchReport rep2{};
-                            bool reok = sess.is64
-                                ? ApplyPatchesX64(sess.hProc, sess.baseAddr, txtBuf, textRva, iat, targetFps, rep2, proof, &sess, rdata, &LoadOrFetchSignedSigManifest)
-                                : ApplyPatchesX86(sess.hProc, sess.baseAddr, txtBuf, textRva, iat, targetFps, rep2, proof, &sess, rdata, &LoadOrFetchSignedSigManifest);
-                            ConPrint(TR("  [OK] Live Reapply: ", "  [OK] \xD0\x9F\xD0\xBE\xD0\xB2\xD1\x82\xD0\xBE\xD1\x80\xD0\xBD\xD0\xBE\xD0\xB5 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5: ") +
-                                     ((reok && rep2.failCount == 0)
-                                         ? TR("SUCCESS", "\xD0\xA3\xD0\xA1\xD0\x9F\xD0\x95\xD0\xA5")
-                                         : (rep2.okCount > 0 ? TR("PARTIAL", "\xD0\xA7\xD0\x90\xD0\xA1\xD0\xA2\xD0\x98\xD0\xA7\xD0\x9D\xD0\x9E")
-                                                             : TR("FAILED", "\xD0\x9E\xD0\xA8\xD0\x98\xD0\x91\xD0\x9A\xD0\x90"))) + "\n");
-                            if (!reok || rep2.failCount > 0 || !rep2.newerVersionAvailable.empty()) {
-                                SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
-                                ConPrint(TR("  -> Check for updates : https://cr1m.net/test-drive\n",
-                                            "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/test-drive\n"));
-                            }
+                        AcquireHighResTimerPeriod();
+                        ApplySystemPerformanceOptimizations(sess.hProc, sess.pid, &sess, allowSwapEffectUpgrade);
+                        PatchReport rep2{};
+                        bool reok = sess.is64
+                            ? ApplyPatchesX64(sess.hProc, sess.baseAddr, txtBuf, textRva, iat, targetFps, rep2, proof, &sess, rdata, &LoadOrFetchSignedSigManifest)
+                            : ApplyPatchesX86(sess.hProc, sess.baseAddr, txtBuf, textRva, iat, targetFps, rep2, proof, &sess, rdata, &LoadOrFetchSignedSigManifest);
+                        ConPrint(TR("  [OK] Live Reapply: ", "  [OK] \xD0\x9F\xD0\xBE\xD0\xB2\xD1\x82\xD0\xBE\xD1\x80\xD0\xBD\xD0\xBE\xD0\xB5 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5: ") +
+                                 ((reok && rep2.failCount == 0)
+                                     ? TR("SUCCESS", "\xD0\xA3\xD0\xA1\xD0\x9F\xD0\x95\xD0\xA5")
+                                     : (rep2.okCount > 0 ? TR("PARTIAL", "\xD0\xA7\xD0\x90\xD0\xA1\xD0\xA2\xD0\x98\xD0\xA7\xD0\x9D\xD0\x9E")
+                                                         : TR("FAILED", "\xD0\x9E\xD0\xA8\xD0\x98\xD0\x91\xD0\x9A\xD0\x90"))) + "\n");
+                        if (!reok || rep2.failCount > 0 || !rep2.newerVersionAvailable.empty()) {
+                            SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
+                            ConPrint(TR("  -> Check for updates : https://cr1m.net/test-drive\n",
+                                        "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/test-drive\n"));
                         }
                     }
                     SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
@@ -441,17 +632,9 @@ void RunLiveTrialWatchdog(AuthSession& auth,
                 }
                 PrintActivationError(st);
             }
-            EnterCriticalSection(&gCtrlCs);
-            gPendingRevertOnClose = false;
-            gWatchSess  = nullptr;
-            gWatchAuth  = nullptr;
-            gWatchProof = nullptr;
-            if (!unlocked && !expiredOrTampered) {
-                RevertModEffects(sess);
-            }
-            LeaveCriticalSection(&gCtrlCs);
         }
     }
+    return false;
 }
 
 } // namespace cr1m

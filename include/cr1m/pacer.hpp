@@ -37,12 +37,20 @@ struct CaveBuilder {
         int32_t disp = static_cast<int32_t>(dataOff) - static_cast<int32_t>(buf.size() + 5);
         u32(static_cast<uint32_t>(disp));
     }
+    void rip32_imm4(uint32_t dataOff) {
+        int32_t disp = static_cast<int32_t>(dataOff) - static_cast<int32_t>(buf.size() + 8);
+        u32(static_cast<uint32_t>(disp));
+    }
 };
 
 inline constexpr size_t   kCaveTotalSize    = 0x2000u; // Page 0 (RW data) + Page 1 (RX code)
 inline constexpr size_t   kCaveCodeOffset   = 0x1000u;
 inline constexpr size_t   kCaveSwitchOffset = 0x1800u;
 
+inline constexpr uint32_t kCaveMagicCrm69 = 0x39364D43u; // Legacy 2-page "CM69"
+inline constexpr uint32_t kCaveMagicCrm68 = 0x38364D43u; // Legacy 2-page "CM68"
+inline constexpr uint32_t kCaveMagicCrm67 = 0x37364D43u; // Legacy 2-page "CM67"
+inline constexpr uint32_t kCaveMagicCrm66 = 0x36364D43u; // Legacy 2-page "CM66"
 inline constexpr uint32_t kCaveMagicCrm65 = 0x35364D43u; // Legacy single-page "CM65"
 inline constexpr uint32_t kCaveMagicCrm64 = 0x34364D43u; // Legacy "CM64"
 inline constexpr uint32_t kCaveMagicCrm63 = 0x33364D43u;
@@ -70,12 +78,14 @@ Crm6TimerBindings PrepareCrm6Timers(HANDLE hp, DWORD pid, bool is64, uint64_t qp
 std::vector<uint8_t> BuildX64Cave(uint32_t targetFps, uint64_t ticksPerFrame,
                                   uint64_t pIatQpc, uint64_t pIatSleep,
                                   const Crm6TimerBindings& tb, uint32_t presSyncMode,
-                                  const AuthProof& proof);
+                                  const AuthProof& proof,
+                                  uint32_t origFpsLimit = 60, uint64_t fpsLimVa = 0);
 
 std::vector<uint8_t> BuildX86Cave(uint32_t caveBase32, uint32_t targetFps, uint64_t ticksPerFrame,
                                   uint32_t pIatQpc, uint32_t pIatSleep,
                                   uint32_t switchJoinVa, const Crm6TimerBindings& tb,
-                                  uint32_t presSyncMode, const AuthProof& proof);
+                                  uint32_t presSyncMode, const AuthProof& proof,
+                                  uint32_t origFpsLimit = 60, uint32_t fpsLimVa = 0);
 
 uintptr_t AllocNearModule(HANDLE hp, uintptr_t targetAddr, SIZE_T size);
 

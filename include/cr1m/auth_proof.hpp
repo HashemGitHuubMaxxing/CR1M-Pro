@@ -18,6 +18,20 @@ namespace cr1m {
 struct HwidBundle;
 class AuthProof;
 
+enum class ReceiptVerifyStatus {
+    Invalid = 0,
+    MatchedCore,
+    MatchedLegacy,
+    ValidSigHwidMismatch
+};
+
+std::optional<AuthProof> VerifySignedReceiptEx(
+    const HwidBundle& hb,
+    const std::string& receiptText,
+    std::string& outLicenseKey,
+    std::string* outIssuedAt,
+    ReceiptVerifyStatus& outStatus);
+
 std::optional<AuthProof> VerifySignedReceipt(
     const HwidBundle& hb,
     const std::string& receiptText,
@@ -74,7 +88,7 @@ inline constexpr uint64_t kExpPubX   = ExpectedPubKeyHash() ^ kPubMask;
 // Only VerifySignedReceipt() and ActivateTrialTokenFromPub() may mint a valid AuthProof.
 class AuthProof final {
 public:
-    static constexpr uint32_t kCaveMagic = 0x36364D43u; // "CM66" (2-page W^X)
+    static constexpr uint32_t kCaveMagic = 0x30374D43u; // "CM70" (2-page W^X + simple 60 FPS/AimSnap lock-free revert)
 
     AuthProof() = delete;
     AuthProof(const AuthProof&) = delete;
@@ -139,6 +153,12 @@ private:
     bool     trialMode_ = false;
     uint64_t leaseSec_  = 0;
 
+    friend std::optional<AuthProof> VerifySignedReceiptEx(
+        const HwidBundle& hb,
+        const std::string& receiptText,
+        std::string& outLicenseKey,
+        std::string* outIssuedAt,
+        ReceiptVerifyStatus& outStatus);
     friend std::optional<AuthProof> VerifySignedReceipt(
         const HwidBundle& hb,
         const std::string& receiptText,

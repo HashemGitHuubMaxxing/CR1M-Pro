@@ -7,10 +7,14 @@
 #include "cr1m/build_config.hpp"
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace cr1m {
 
 struct SmbiosSnapshot {
+    bool readOk = false;
+    bool hasType1 = false;
+    bool hasType2 = false;
     int chassisType = -1;
     std::string sysMfr;
     std::string sysProd;
@@ -27,6 +31,7 @@ struct SmbiosSnapshot {
 struct SpoofReport {
     bool regVsSmbiosMismatch = false;
     bool badSmbiosUuid = false;
+    bool smbiosReadFailed = false;
 
     bool hasTrialBlockFlag() const;
     bool hasPurchaseWarning() const;
@@ -37,10 +42,18 @@ struct SpoofReport {
 struct HwidBundle {
     std::string v1;
     std::string v2;
+    std::string coreId;
     std::string physTrialId;
+    std::vector<std::string> legacyCandidateIds;
+    std::string cpuHash;
+    std::string uuidHash;
+    std::string boardHash;
+    std::string osGuidHash;
+    bool usedMachineGuidFallback = false;
     SpoofReport spoof;
 };
 
+bool           IsGenericSmbiosToken(const std::string& raw);
 SmbiosSnapshot ReadSmbiosSnapshot();
 HwidBundle     ComputeHwidBundle();
 void           PrintSpooferWarning(const SpoofReport& sp);

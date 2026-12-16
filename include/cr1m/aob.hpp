@@ -12,7 +12,7 @@
 
 namespace cr1m {
 
-inline constexpr const char* kModVersion = "2.6.0";
+inline constexpr const char* kModVersion = "2.6.1";
 
 struct PatElem {
     int16_t b;
@@ -42,6 +42,7 @@ struct ModSessionState {
     bool skipWin10Patch = false;
     bool legacyWin10Patched = false;
     bool forceSpinPacer = false;
+    bool isTrialSession = false;
     std::vector<PatchBackup> backups;
 
     void recordOriginal(uint32_t rva, const std::vector<uint8_t>& curBytes);

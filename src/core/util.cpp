@@ -3,13 +3,20 @@
 // Redistribution of compiled binaries or modified forks is strictly prohibited.
 
 #include "cr1m/util.hpp"
+#include <mmsystem.h>
+#include <shellapi.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <iomanip>
 #include <sstream>
 
 namespace cr1m {
+
+namespace {
+std::atomic<bool> gHighResTimerActive{ false };
+} // namespace
 
 void WipeStr(std::string& s) {
     if (!s.empty()) SecureZeroMemory(&s[0], s.size());
@@ -32,8 +39,13 @@ std::string StripWhitespace(const std::string& s) {
             continue;
         }
         if (i + 2 < s.size() && c == 0xE2 && static_cast<unsigned char>(s[i + 1]) == 0x80 &&
-            (static_cast<unsigned char>(s[i + 2]) == 0x8B || static_cast<unsigned char>(s[i + 2]) == 0x8C ||
-             static_cast<unsigned char>(s[i + 2]) == 0x8D)) {
+            ((static_cast<unsigned char>(s[i + 2]) >= 0x8B && static_cast<unsigned char>(s[i + 2]) <= 0x8F) ||
+             (static_cast<unsigned char>(s[i + 2]) >= 0xAA && static_cast<unsigned char>(s[i + 2]) <= 0xAE))) {
+            i += 3;
+            continue;
+        }
+        if (i + 2 < s.size() && c == 0xE2 && static_cast<unsigned char>(s[i + 1]) == 0x81 &&
+            static_cast<unsigned char>(s[i + 2]) >= 0xA6 && static_cast<unsigned char>(s[i + 2]) <= 0xA9) {
             i += 3;
             continue;
         }
@@ -221,6 +233,8 @@ bool SaveLicenseKeyAtomic(const std::string& licDir, const std::string& licPath,
     std::string tmpPath = licPath + ".tmp";
     std::wstring wTmp = Utf8ToWide(tmpPath);
     std::wstring wDst = Utf8ToWide(licPath);
+    SetFileAttributesW(wDst.c_str(), FILE_ATTRIBUTE_NORMAL);
+    SetFileAttributesW(wTmp.c_str(), FILE_ATTRIBUTE_NORMAL);
     if (WriteFileUtf8W(wTmp, content)) {
         if (MoveFileExW(wTmp.c_str(), wDst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             return true;
@@ -269,6 +283,74 @@ std::string GetAppDataBaseDir() {
     }
     if (appData.empty()) return "CR1M_Pro_Mod";
     return appData + "\\CR1M_Pro_Mod";
+}
+
+std::string GetLocalAppDataBaseDir() {
+    std::string localApp = GetEnvVarUtf8("LOCALAPPDATA");
+    if (localApp.empty()) {
+        std::string profile = GetEnvVarUtf8("USERPROFILE");
+        if (!profile.empty()) localApp = profile + "\\AppData\\Local";
+    }
+    if (localApp.empty()) return "";
+    return localApp + "\\CR1M_Pro_Mod";
+}
+
+std::string GetProgramDataBaseDir() {
+    std::string progData = GetEnvVarUtf8("PROGRAMDATA");
+    if (progData.empty()) return "";
+    return progData + "\\CR1M_Pro_Mod";
+}
+
+bool ReadRegCr1mStringW(const std::wstring& valName, std::string& outVal) {
+    outVal.clear();
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\CR1MPro", 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD ty = 0, cb = 0;
+    bool ok = false;
+    if (RegQueryValueExW(hk, valName.c_str(), NULL, &ty, NULL, &cb) == ERROR_SUCCESS &&
+        ty == REG_SZ && cb > sizeof(wchar_t) && cb <= 16384) {
+        std::wstring wBuf(cb / sizeof(wchar_t), L'\0');
+        if (RegQueryValueExW(hk, valName.c_str(), NULL, &ty, reinterpret_cast<LPBYTE>(wBuf.data()), &cb) == ERROR_SUCCESS) {
+            while (!wBuf.empty() && wBuf.back() == L'\0') wBuf.pop_back();
+            if (!wBuf.empty()) {
+                outVal = WideToUtf8(wBuf);
+                ok = true;
+            }
+        }
+    }
+    RegCloseKey(hk);
+    return ok;
+}
+
+bool WriteRegCr1mStringW(const std::wstring& valName, const std::string& val) {
+    HKEY hk = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\CR1MPro", 0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) != ERROR_SUCCESS) {
+        return false;
+    }
+    std::wstring wVal = Utf8ToWide(val);
+    LONG r = RegSetValueExW(hk, valName.c_str(), 0, REG_SZ,
+                            reinterpret_cast<const BYTE*>(wVal.c_str()),
+                            static_cast<DWORD>((wVal.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(hk);
+    return r == ERROR_SUCCESS;
+}
+
+void DeleteRegCr1mValueW(const std::wstring& valName) {
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\CR1MPro", 0, KEY_SET_VALUE, &hk) == ERROR_SUCCESS) {
+        RegDeleteValueW(hk, valName.c_str());
+        RegCloseKey(hk);
+    }
+}
+
+bool IsRunningFromTempZipW() {
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD n = GetModuleFileNameW(NULL, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+    if (n == 0 || n >= static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]))) return false;
+    std::string p = ToUpperAscii(WideToUtf8(std::wstring(buf, n)));
+    return (p.find("\\TEMP\\") != std::string::npos) && (p.find(".ZIP\\") != std::string::npos);
 }
 
 void PurgeLegacyDebugLogs() {
@@ -356,8 +438,31 @@ std::string NormalizeLicenseKeyPaste(const std::string& raw) {
     norm.reserve(raw.size());
     for (size_t i = 0; i < raw.size();) {
         unsigned char c = static_cast<unsigned char>(raw[i]);
+        // Strip UTF-8 BOM (EF BB BF) and bidi/zero-width marks (U+200B..U+200F, U+202A..U+202E, U+2066..U+2069)
+        // while keeping ASCII spacing/punctuation intact so surrounding-text extraction works cleanly too.
+        if (i + 2 < raw.size() && c == 0xEF && static_cast<unsigned char>(raw[i + 1]) == 0xBB &&
+            static_cast<unsigned char>(raw[i + 2]) == 0xBF) {
+            i += 3;
+            continue;
+        }
         if (i + 2 < raw.size() && c == 0xE2 && static_cast<unsigned char>(raw[i + 1]) == 0x80 &&
-            (static_cast<unsigned char>(raw[i + 2]) >= 0x90 && static_cast<unsigned char>(raw[i + 2]) <= 0x94)) {
+            ((static_cast<unsigned char>(raw[i + 2]) >= 0x8B && static_cast<unsigned char>(raw[i + 2]) <= 0x8F) ||
+             (static_cast<unsigned char>(raw[i + 2]) >= 0xAA && static_cast<unsigned char>(raw[i + 2]) <= 0xAE))) {
+            i += 3;
+            continue;
+        }
+        if (i + 2 < raw.size() && c == 0xE2 && static_cast<unsigned char>(raw[i + 1]) == 0x81 &&
+            static_cast<unsigned char>(raw[i + 2]) >= 0xA6 && static_cast<unsigned char>(raw[i + 2]) <= 0xA9) {
+            i += 3;
+            continue;
+        }
+        if (i + 1 < raw.size() && c == 0xC2 && static_cast<unsigned char>(raw[i + 1]) == 0xA0) {
+            norm.push_back(' ');
+            i += 2;
+            continue;
+        }
+        if (i + 2 < raw.size() && c == 0xE2 && static_cast<unsigned char>(raw[i + 1]) == 0x80 &&
+            (static_cast<unsigned char>(raw[i + 2]) >= 0x90 && static_cast<unsigned char>(raw[i + 2]) <= 0x95)) {
             norm.push_back('-');
             i += 3;
             continue;
@@ -375,12 +480,41 @@ std::string NormalizeLicenseKeyPaste(const std::string& raw) {
     std::string cleaned = ToUpperAscii(CleanKeyPaste(norm));
     if (IsValidLicenseKeyFormat(cleaned)) return cleaned;
 
+    // Support dashless or space-separated copy-paste (e.g. "CR1M XXXX XXXX XXXX" -> "CR1M-XXXX-XXXX-XXXX")
+    auto tryFormatCompact16 = [](const std::string& compact) -> std::string {
+        if (compact.size() == 16 && compact.rfind("CR1M", 0) == 0) {
+            std::string formatted = "CR1M-" + compact.substr(4, 4) + "-" +
+                                    compact.substr(8, 4) + "-" + compact.substr(12, 4);
+            if (IsValidLicenseKeyFormat(formatted)) return formatted;
+        }
+        return "";
+    };
+    if (std::string fmt = tryFormatCompact16(cleaned); !fmt.empty()) return fmt;
+
     std::string upperRaw = ToUpperAscii(norm);
     for (size_t pos = 0; pos + 19 <= upperRaw.size(); ++pos) {
         if (upperRaw[pos] == 'C' && upperRaw[pos + 1] == 'R' &&
-            upperRaw[pos + 2] == '1' && upperRaw[pos + 3] == 'M' && upperRaw[pos + 4] == '-') {
+            upperRaw[pos + 2] == '1' && upperRaw[pos + 3] == 'M' &&
+            (upperRaw[pos + 4] == '-' || upperRaw[pos + 4] == ' ')) {
             std::string cand = upperRaw.substr(pos, 19);
+            if (cand[4] == ' ') cand[4] = '-';
+            if (cand[9] == ' ') cand[9] = '-';
+            if (cand[14] == ' ') cand[14] = '-';
             if (IsValidLicenseKeyFormat(cand)) return cand;
+        }
+    }
+    // Extract CR1M + 12 valid alphanumeric characters ignoring spaces/dashes within surrounding text
+    for (size_t pos = 0; pos + 16 <= upperRaw.size(); ++pos) {
+        if (upperRaw[pos] == 'C' && upperRaw[pos + 1] == 'R' &&
+            upperRaw[pos + 2] == '1' && upperRaw[pos + 3] == 'M') {
+            std::string compact = "CR1M";
+            for (size_t j = pos + 4; j < upperRaw.size() && compact.size() < 16 && (j - pos) < 32; ++j) {
+                char ch = upperRaw[j];
+                if (ch == '-' || ch == ' ' || ch == '\t' || ch == '_') continue;
+                if (IsValidLicenseKeyChar(ch)) compact.push_back(ch);
+                else break;
+            }
+            if (std::string fmt = tryFormatCompact16(compact); !fmt.empty()) return fmt;
         }
     }
     return cleaned;
@@ -513,6 +647,54 @@ bool JsonExtractUint64Field(const std::string& json, const std::string& key, uin
     }
     outVal = v;
     return true;
+}
+
+void AcquireHighResTimerPeriod() {
+    bool expected = false;
+    if (gHighResTimerActive.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        timeBeginPeriod(1);
+    }
+}
+
+void ReleaseHighResTimerPeriod() {
+    bool expected = true;
+    if (gHighResTimerActive.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
+        timeEndPeriod(1);
+    }
+}
+
+bool RelaunchSelfForTrialEnded(const std::string& cliLang, const std::string& trialStore) {
+    wchar_t exePath[MAX_PATH * 2]{};
+    DWORD n = GetModuleFileNameW(NULL, exePath, static_cast<DWORD>(sizeof(exePath) / sizeof(exePath[0])));
+    if (n == 0 || n >= static_cast<DWORD>(sizeof(exePath) / sizeof(exePath[0]))) {
+        return false;
+    }
+    std::wstring curExe(exePath, n);
+    size_t slash = curExe.find_last_of(L"\\/");
+    std::wstring curDir = (slash != std::wstring::npos) ? curExe.substr(0, slash) : L".";
+
+    std::wstring args = L"--trial-ended";
+    if (cliLang == "EN") args += L" --lang=en";
+    else if (cliLang == "RU") args += L" --lang=ru";
+    if (trialStore == "MSSTORE") args += L" --trial-store=MSSTORE";
+    else if (trialStore == "STEAM") args += L" --trial-store=STEAM";
+    else if (trialStore == "WGC") args += L" --trial-store=WGC";
+
+    std::wstring cmdLine = L"\"" + curExe + L"\" " + args;
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(curExe.c_str(), cmdBuf.data(), NULL, NULL, FALSE,
+                       CREATE_NEW_CONSOLE, NULL, curDir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+    HINSTANCE r = ShellExecuteW(NULL, L"open", curExe.c_str(), args.c_str(), curDir.c_str(), SW_SHOWNORMAL);
+    return reinterpret_cast<uintptr_t>(r) > 32u;
 }
 
 } // namespace cr1m
