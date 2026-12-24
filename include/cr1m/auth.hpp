@@ -18,6 +18,7 @@ namespace cr1m {
 struct AuthSession {
     bool licensed = false;
     bool trialActive = false;
+    bool otaLaunched = false;
     uint64_t trialUsedSec = 0;
     uint64_t trialRemainingSec = 0;
     uint64_t maxWallSec = 0;
@@ -125,6 +126,7 @@ void PrintActivationError(ActivateStatus st);
 
 std::optional<AuthProof> EnsureAuthOrTrial(bool nonInteractive, AuthSession& outAuth,
                                            bool trialJustEnded = false,
-                                           const std::string& trialStoreHint = "");
+                                           const std::string& trialStoreHint = "",
+                                           HANDLE* singleInstMutex = nullptr);
 
 } // namespace cr1m

@@ -30,7 +30,7 @@
    (Note: If Windows SmartScreen appears on first launch of an unsigned build,
    click "More info" -> "Run anyway".)
 3. Press [ENTER] to start your 15 minute Free Test Drive immediately, OR paste
-   your personal CR1M-XXXX-XXXX-XXXX license key from https://cr1m.net/test-drive.
+   your personal CR1M-XXXX-XXXX-XXXX license key from https://cr1m.net/buy.
 4. On first activation, CR1M Pro connects briefly over HTTPS to bind your
    key to this PC and downloads a cryptographically signed RSA 2048 offline
    receipt to %APPDATA%\CR1M_Pro_Mod\license.key.
@@ -72,8 +72,8 @@ override defaults:
 5. UPDATES, SUPPORT & LICENSE RECOVERY
 --------------------------------------
 Check for the latest release, recover a lost license key, or get setup help
-anytime at https://cr1m.net/test-drive or contact support@cr1m.net.
+anytime at https://cr1m.net/buy or contact support@cr1m.net.
 
 ================================================================================
-                        CR1M Pro Mod v2.6.1 | Delivered by CR1M
+                        CR1M Pro Mod v2.6.2 | Delivered by CR1M
 ================================================================================

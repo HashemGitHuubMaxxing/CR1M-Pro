@@ -623,8 +623,8 @@ bool RunLiveTrialWatchdog(AuthSession& auth,
                                                          : TR("FAILED", "\xD0\x9E\xD0\xA8\xD0\x98\xD0\x91\xD0\x9A\xD0\x90"))) + "\n");
                         if (!reok || rep2.failCount > 0 || !rep2.newerVersionAvailable.empty()) {
                             SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
-                            ConPrint(TR("  -> Check for updates : https://cr1m.net/test-drive\n",
-                                        "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/test-drive\n"));
+                            ConPrint(TR("  -> Check for updates : https://cr1m.net/buy\n",
+                                        "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/buy\n"));
                         }
                     }
                     SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);

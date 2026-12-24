@@ -28,6 +28,9 @@ struct ServerTrialStatus {
     uint64_t    serverUtc = 0;
     bool        expired = false;
     bool        settledUnclean = false;
+    bool        blockedByIpLimit = false;
+    bool        blockedByRevokedLicense = false;
+    bool        updateRequired = false;
     std::string sessionId;
 };
 

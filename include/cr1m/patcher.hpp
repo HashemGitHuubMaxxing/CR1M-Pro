@@ -21,6 +21,14 @@ void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionStat
                                          bool* outRegOk = nullptr);
 void RevertModEffects(ModSessionState& sess, bool fastClose = false);
 
+bool PreflightCheckCoreSignaturesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt, uint32_t txtRva,
+                                     const Kernel32Iat& iat, bool skipWin10, PatchReport& report,
+                                     const AuthProof& proof, SigManifestProvider manifestProvider = nullptr);
+
+bool PreflightCheckCoreSignaturesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt, uint32_t txtRva,
+                                     const Kernel32Iat& iat, bool skipWin10, PatchReport& report,
+                                     const AuthProof& proof, SigManifestProvider manifestProvider = nullptr);
+
 bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt, uint32_t txtRva,
                      const Kernel32Iat& iat, uint32_t targetFps, PatchReport& report,
                      const AuthProof& proof, ModSessionState* sess = nullptr,

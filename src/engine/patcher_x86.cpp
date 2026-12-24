@@ -61,6 +61,195 @@ bool FixSnapAbsX86(HANDLE hp, uintptr_t base, uint32_t movssRva, const RdataSlic
     return false;
 }
 
+struct PatchSitesX86 {
+    uint32_t rSwitchT = 0;
+    uint32_t rLoopB = 0;
+    uint32_t rPresentBuf = 0;
+    uint32_t rGetFps = 0;
+    uint32_t rSetFps = 0;
+    uint32_t fpsLimRva = 0;
+    uint32_t rWin10 = 0;
+    uint32_t updRoundfLen = 48;
+    uint32_t rUpdRoundf = 0;
+    uint32_t rUpdSnap1 = 0;
+    uint32_t rUpdSnap2 = 0;
+    uint32_t rUpdSnap3 = 0;
+    uint32_t rUpdRotSnap = 0;
+    uint32_t rUpdRotSnap2 = 0;
+    uint32_t rRotBr = 0;
+    uint32_t rRotAcc = 0;
+    uint32_t rSilVisDup = 0;
+    uint32_t rSilAddDedup = 0;
+    uint32_t rSilAddTail = 0;
+    uint32_t rSilKeepCacheHeal = 0;
+    uint32_t rPrecacheCamo1 = 0;
+    uint32_t rPrecacheCamo2 = 0;
+};
+
+PatchSitesX86 ResolvePatchSitesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt, uint32_t txtRva,
+                                   const Kernel32Iat& iat, uint32_t caveMagic, bool skipWin10,
+                                   PatchReport& report, SigManifestProvider manifestProvider) {
+    PatchSitesX86 s{};
+
+    // 1. Tier 1 hardened primary AOBs + Tier 2 local structural fallbacks (strictly read only)
+    s.rSwitchT = ScanAob(txt.data(), txt.size(), txtRva,
+        "83 F8 01 75 ?? 8D 78 3B E9 ?? ?? 00 00 83 F8 02 75 ?? ?? ?? ?? ?? ?? ?? ?? ?? E8", 18);
+
+    s.rLoopB = ScanAob(txt.data(), txt.size(), txtRva,
+        "B8 E8 03 00 00 99 F7 ?? ?? 8B F0 B8 01 00 00 00 2B F1 83 FE 01 0F 4C F0 E8 ?? ?? ?? ?? 84 C0 74 ?? 56 FF|E8", 34);
+    if (!s.rLoopB) {
+        s.rLoopB = ResolveLoopBByIat(txt.data(), txt.size(), txtRva, base, false, iat.pSleepRva, hp, caveMagic);
+    }
+    s.rPresentBuf = ScanAob(txt.data(), txt.size(), txtRva,
+        "D1 E9 83 E1 01 85 D2 74 ?? 8B 02 6A 01 68 ?? ?? 00 00 68 ?? ?? ?? ?? 68 ?? ?? ?? ?? 6A|E8 ?? ?? ?? ?? ?? ??", 28);
+
+    uint32_t rFpsPair = ScanAob(txt.data(), txt.size(), txtRva,
+        "55 8B EC 8B 45 08 56 8B F1 89 06 C7 46 04 00 00 00 00 E8 ?? ?? ?? ?? FF 36 89 46 04 E8 ?? ?? ?? ?? 83 C4 04", 0);
+    if (rFpsPair && (rFpsPair - txtRva) + 33 < txt.size()) {
+        int32_t relG = *reinterpret_cast<const int32_t*>(&txt[(rFpsPair - txtRva) + 19]);
+        int32_t relS = *reinterpret_cast<const int32_t*>(&txt[(rFpsPair - txtRva) + 29]);
+        s.rGetFps = rFpsPair + 18 + 5 + static_cast<uint32_t>(relG);
+        s.rSetFps = rFpsPair + 28 + 5 + static_cast<uint32_t>(relS);
+    }
+    if (!s.rGetFps && s.rLoopB) {
+        s.rGetFps = ResolveGetFpsNearLoopB(txt.data(), txt.size(), txtRva, base, false, s.rLoopB);
+    }
+
+    auto extractFpsLimit = [&](uint32_t gRva, uint32_t sRva) -> uint32_t {
+        uint8_t b[13]{};
+        auto isValidDataVa = [&](uint32_t va) -> bool {
+            uint32_t base32 = static_cast<uint32_t>(base);
+            if (va <= base32 + txtRva + static_cast<uint32_t>(txt.size())) return false;
+            if (va - base32 >= 0x10000000u) return false;
+            uint32_t maybeMag = 0;
+            if (va >= 4 && ReadMem(hp, static_cast<uintptr_t>(va - 4), &maybeMag, 4) &&
+                (maybeMag == caveMagic || maybeMag == kCaveMagicCrm69 || maybeMag == kCaveMagicCrm68 || maybeMag == kCaveMagicCrm67 || maybeMag == kCaveMagicCrm66)) {
+                return false;
+            }
+            return true;
+        };
+        if (sRva && ReadMem(hp, base + sRva, b, 13) && b[0] == 0x55 && b[6] == 0xA3) {
+            uint32_t va = *reinterpret_cast<uint32_t*>(b + 7);
+            if (isValidDataVa(va)) return va - static_cast<uint32_t>(base);
+        }
+        if (gRva && ReadMem(hp, base + gRva, b, 6) && b[0] == 0xA1) {
+            uint32_t va = *reinterpret_cast<uint32_t*>(b + 1);
+            if (isValidDataVa(va)) return va - static_cast<uint32_t>(base);
+        }
+        return 0;
+    };
+
+    s.fpsLimRva = extractFpsLimit(s.rGetFps, s.rSetFps);
+    if (!s.rSetFps && s.fpsLimRva) {
+        s.rSetFps = ResolveSetFpsFromLimitRva(txt.data(), txt.size(), txtRva, base, false, s.fpsLimRva);
+    }
+
+    s.rWin10 = ScanAob(txt.data(), txt.size(), txtRva,
+        "55|B0 8B|01 EC|C3 81 EC ?? ?? 00 00 A1 ?? ?? ?? ?? 33 C5 89 45 FC 56 68 00 01 00 00 8D 85 ?? ?? FF FF C7 85 ?? ?? FF FF 1C 01 00 00", 0);
+
+    s.updRoundfLen = 48;
+    s.rUpdRoundf = ScanAob(txt.data(), txt.size(), txtRva,
+        "F3 0F 10 45 08 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? F3 0F 10 2D ?? ?? ?? ?? 0F 57 ?? F3 0F 59", 5);
+    if (!s.rUpdRoundf) {
+        s.rUpdRoundf = ScanAob(txt.data(), txt.size(), txtRva,
+            "F3 0F 10 45 08 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? F3 0F 10 2D ?? ?? ?? ?? 0F 57 ?? F3 0F 59", 5);
+        if (s.rUpdRoundf) s.updRoundfLen = 54;
+    }
+    s.rUpdSnap1 = ScanAob(txt.data(), txt.size(), txtRva,
+        "0F 28 ?? 73 03 0F 57 ?? F3 0F 10 35 ?? ?? ?? ?? 0F 2F ?? 72 ?? 0F 28 C4 EB ?? F3 0F 59 CD F3 0F 58 C1 EB ?? F3 0F 10 35 ?? ?? ?? ?? F3 0F 10 0D", 8);
+    s.rUpdSnap2 = s.rUpdSnap1 ? ResolveX86UpdSnap2(txt.data(), txt.size(), txtRva, s.rUpdSnap1) : 0;
+    s.rUpdSnap3 = ScanAob(txt.data(), txt.size(), txtRva,
+        "F3 0F 11 44 24 ?? EB 08 F3 0F 10 35 ?? ?? ?? ?? F3 0F 10 ?? 24 ?? F3 0F 10 64 24 ?? 0F 2E ??", 8);
+    s.rUpdRotSnap = ScanAob(txt.data(), txt.size(), txtRva,
+        "F3 0F 10 1F F3 0F 10 2D ?? ?? ?? ?? F3 0F 10 35 ?? ?? ?? ?? 0F 2E CB 9F F6 C4 44 0F 8B", 12);
+    if (!s.rUpdRotSnap) {
+        auto rotHits = ScanAobAll(txt.data(), txt.size(), txtRva,
+            "0F 28 C8 F3 0F 5C CB 0F 2F CA 0F 28 D1 73 07 0F 57 15 ?? ?? ?? ?? F3 0F 10 ?? ?? ?? ?? ?? 0F 2F ?? 73 0C 0F 28 C1 F3 0F 59 45 ?? F3 0F 58 C3");
+        if (rotHits.size() == 2 && rotHits[1] > rotHits[0] && (rotHits[1] - rotHits[0]) < 0x300u) {
+            s.rUpdRotSnap = rotHits[0] + 22u;
+            s.rUpdRotSnap2 = rotHits[1] + 22u;
+        } else if (rotHits.size() == 1) {
+            s.rUpdRotSnap = rotHits[0] + 22u;
+        }
+    }
+    s.rRotBr = ScanAob(txt.data(), txt.size(), txtRva,
+        "89 44 24 ?? 89 4C 24 ?? 75|74 ?? 80 BE ?? ?? 00 00 00 74 ?? F3 0F 10 5C 24 ?? F3 0F 10 54 24 ?? EB", 8);
+    s.rRotAcc = ScanAob(txt.data(), txt.size(), txtRva,
+        "F3 0F 5E 8E ?? ?? 00 00 F3 0F 11 4C 24 ?? F3 0F 58|10 05 ?? ?? ?? ?? F3 0F 11 44 24 ?? 0F 28 E0", 14);
+
+    s.rSilVisDup = ScanAob(txt.data(), txt.size(), txtRva,
+        "E8 ?? ?? ?? ?? 8B CF E8 ?? ?? ?? ?? 8B CF E8 ?? ?? ?? ?? 68 ?? ?? ?? ?? 8B CF E8 ?? ?? ?? ?? EB 17|2D 8D 45 ?? C6 45 ?? 00", 32);
+    s.rSilAddDedup = ScanAob(txt.data(), txt.size(), txtRva,
+        "56 53 E8 ?? ?? ?? ?? 8B 73 24 83 C4 08 8B 36 80 7E 0D 00 0F 85 ?? ?? ?? ?? 80 7D ?? 00 BB|0F ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 66 8B 45 ?? 0F 57 C0 8B 7E 10", 25);
+    s.rSilAddTail = ScanAob(txt.data(), txt.size(), txtRva,
+        "80 7E 0D 00 0F 84 ?? ?? ?? ?? 8B 5D ?? 80 7D ?? 00 75|EB 0B 6A 00 53 E8 ?? ?? ?? ?? 83 C4 08 5F 5E 5B 8B E5 5D C2 04 00", 17);
+    s.rSilKeepCacheHeal = ScanAob(txt.data(), txt.size(), txtRva,
+        "3B 73 3C 74 03 89 73 3C 80 7B 34 00 75|EB 0C 8D 45 08 50 8D 4B 44 E8 ?? ?? ?? ?? 8B 4D ??", 12);
+    s.rPrecacheCamo1 = ScanAob(txt.data(), txt.size(), txtRva,
+        "8B CE 6A 01 E8 ?? ?? ?? ?? 56 E8|90 ?? ?? ?? ?? 53 56 E8 ?? ?? ?? ?? 56 E8|90 ?? ?? ?? ?? 8B 8D ?? ?? FF FF 83 C4 10", 10);
+    s.rPrecacheCamo2 = s.rPrecacheCamo1 ? ResolveX86PrecacheCamo2(txt.data(), txt.size(), txtRva, s.rPrecacheCamo1) : 0;
+
+    // 2. Tier 3 RSA 2048 signed remote hotfix manifest (ONLY invoked when 1+ required slot missed locally)
+    auto hasAnyMissing = [&]() -> bool {
+        return !s.rSwitchT || !s.rLoopB || !s.rGetFps || !s.rSetFps || (!s.rWin10 && !skipWin10) ||
+               !s.rUpdRoundf || !s.rUpdSnap1 || !s.rUpdSnap2 || !s.rUpdSnap3 || !s.rUpdRotSnap ||
+               !s.rRotBr || !s.rRotAcc || !s.rSilVisDup || !s.rSilAddDedup || !s.rSilAddTail ||
+               !s.rPrecacheCamo1 || !s.rPrecacheCamo2;
+    };
+
+    if (manifestProvider && hasAnyMissing()) {
+        for (int pass = 0; pass < 2 && hasAnyMissing(); ++pass) {
+            SignedSigManifest mf{};
+            if (!manifestProvider(false, pass == 1, mf)) continue;
+            if (CompareSemver(mf.latestModVersion, kModVersion) > 0) {
+                report.newerVersionAvailable = mf.latestModVersion;
+            }
+            auto trySlot = [&](uint32_t& dst, const char* slotName) {
+                if (dst) return;
+                uint32_t cand = EvaluateManifestRulesForSlot(txt.data(), txt.size(), txtRva, mf, slotName);
+                if (cand) {
+                    dst = cand;
+                    report.usedRemoteHotfix = true;
+                }
+            };
+            trySlot(s.rSwitchT, "SwitchT");
+            trySlot(s.rLoopB, "LoopB");
+            trySlot(s.rGetFps, "GetFps");
+            trySlot(s.rSetFps, "SetFps");
+            trySlot(s.rWin10, "Win10");
+            trySlot(s.rUpdRoundf, "UpdRoundf");
+            trySlot(s.rUpdSnap1, "UpdSnap1");
+            if (!s.rUpdSnap2 && s.rUpdSnap1) {
+                s.rUpdSnap2 = ResolveX86UpdSnap2(txt.data(), txt.size(), txtRva, s.rUpdSnap1);
+            }
+            trySlot(s.rUpdSnap2, "UpdSnap2");
+            trySlot(s.rUpdSnap3, "UpdSnap3");
+            trySlot(s.rUpdRotSnap, "UpdRotSnap");
+            trySlot(s.rRotBr, "RotBr");
+            trySlot(s.rRotAcc, "RotAcc");
+            trySlot(s.rSilVisDup, "SilVisDup");
+            trySlot(s.rSilAddDedup, "SilAddDedup");
+            trySlot(s.rSilAddTail, "SilAddTail");
+            trySlot(s.rPrecacheCamo1, "PrecacheCamo1");
+            if (!s.rPrecacheCamo2 && s.rPrecacheCamo1) {
+                s.rPrecacheCamo2 = ResolveX86PrecacheCamo2(txt.data(), txt.size(), txtRva, s.rPrecacheCamo1);
+            }
+            trySlot(s.rPrecacheCamo2, "PrecacheCamo2");
+
+            if (!s.rGetFps && s.rLoopB) {
+                s.rGetFps = ResolveGetFpsNearLoopB(txt.data(), txt.size(), txtRva, base, false, s.rLoopB);
+            }
+            if (!s.fpsLimRva) s.fpsLimRva = extractFpsLimit(s.rGetFps, s.rSetFps);
+            if (!s.rSetFps && s.fpsLimRva) {
+                s.rSetFps = ResolveSetFpsFromLimitRva(txt.data(), txt.size(), txtRva, base, false, s.fpsLimRva);
+            }
+        }
+    }
+
+    if (!s.fpsLimRva) s.fpsLimRva = extractFpsLimit(s.rGetFps, s.rSetFps);
+    return s;
+}
+
 } // namespace
 
 void ApplySystemPerformanceOptimizations(HANDLE hProc, DWORD pid, ModSessionState* sess,
@@ -263,6 +452,38 @@ void RevertModEffects(ModSessionState& sess, bool fastClose) {
     sess.backups.clear();
 }
 
+bool PreflightCheckCoreSignaturesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt, uint32_t txtRva,
+                                     const Kernel32Iat& iat, bool skipWin10, PatchReport& report,
+                                     const AuthProof& proof, SigManifestProvider manifestProvider) {
+    report = PatchReport{};
+    if (!proof.isValid()) return false;
+    const uint32_t caveMagic = proof.deriveCaveMagic();
+    if (caveMagic == 0) return false;
+
+    PatchSitesX86 s = ResolvePatchSitesX86(hp, base, txt, txtRva, iat, caveMagic, skipWin10, report, manifestProvider);
+    bool loopHookable = false;
+    if (s.rLoopB && iat.pQpcRva && iat.pSleepRva) {
+        uint8_t curLb[6]{};
+        if (ReadMem(hp, base + s.rLoopB, curLb, 6)) {
+            if ((curLb[0] == 0xFF && curLb[1] == 0x15) || curLb[0] == 0xE8) {
+                loopHookable = true;
+            }
+        }
+    }
+    bool switchHookable = false;
+    if (s.rSwitchT) {
+        uint8_t curSw[8]{};
+        if (ReadMem(hp, base + s.rSwitchT, curSw, 8)) {
+            if ((curSw[0] == 0x8D && curSw[3] == 0xE9) || curSw[0] == 0xE9) {
+                switchHookable = true;
+            }
+        }
+    }
+    report.fpsCoreOk = switchHookable && (s.rGetFps != 0) && (s.rSetFps != 0) && (s.rWin10 != 0 || skipWin10);
+    report.pacerOk = loopHookable;
+    return report.fpsCoreOk && report.pacerOk;
+}
+
 bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt, uint32_t txtRva,
                      const Kernel32Iat& iat, uint32_t targetFps, PatchReport& report,
                      const AuthProof& proof, ModSessionState* sess,
@@ -272,165 +493,30 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     const uint32_t caveMagic = proof.deriveCaveMagic();
     if (caveMagic == 0) return false;
 
-    // 1. Tier 1 hardened primary AOBs + Tier 2 local structural fallbacks
-    uint32_t rSwitchT = ScanAob(txt.data(), txt.size(), txtRva,
-        "83 F8 01 75 ?? 8D 78 3B E9 ?? ?? 00 00 83 F8 02 75 ?? ?? ?? ?? ?? ?? ?? ?? ?? E8", 18);
-
-    uint32_t rLoopB = ScanAob(txt.data(), txt.size(), txtRva,
-        "B8 E8 03 00 00 99 F7 ?? ?? 8B F0 B8 01 00 00 00 2B F1 83 FE 01 0F 4C F0 E8 ?? ?? ?? ?? 84 C0 74 ?? 56 FF|E8", 34);
-    if (!rLoopB) {
-        rLoopB = ResolveLoopBByIat(txt.data(), txt.size(), txtRva, base, false, iat.pSleepRva, hp, caveMagic);
-    }
-    uint32_t rPresentBuf = ScanAob(txt.data(), txt.size(), txtRva,
-        "D1 E9 83 E1 01 85 D2 74 ?? 8B 02 6A 01 68 ?? ?? 00 00 68 ?? ?? ?? ?? 68 ?? ?? ?? ?? 6A|E8 ?? ?? ?? ?? ?? ??", 28);
-
-    uint32_t rGetFps = 0, rSetFps = 0;
-    uint32_t rFpsPair = ScanAob(txt.data(), txt.size(), txtRva,
-        "55 8B EC 8B 45 08 56 8B F1 89 06 C7 46 04 00 00 00 00 E8 ?? ?? ?? ?? FF 36 89 46 04 E8 ?? ?? ?? ?? 83 C4 04", 0);
-    if (rFpsPair && (rFpsPair - txtRva) + 33 < txt.size()) {
-        int32_t relG = *reinterpret_cast<const int32_t*>(&txt[(rFpsPair - txtRva) + 19]);
-        int32_t relS = *reinterpret_cast<const int32_t*>(&txt[(rFpsPair - txtRva) + 29]);
-        rGetFps = rFpsPair + 18 + 5 + static_cast<uint32_t>(relG);
-        rSetFps = rFpsPair + 28 + 5 + static_cast<uint32_t>(relS);
-    }
-    if (!rGetFps && rLoopB) {
-        rGetFps = ResolveGetFpsNearLoopB(txt.data(), txt.size(), txtRva, base, false, rLoopB);
-    }
-
-    auto extractFpsLimit = [&](uint32_t gRva, uint32_t sRva) -> uint32_t {
-        uint8_t b[13]{};
-        auto isValidDataVa = [&](uint32_t va) -> bool {
-            uint32_t base32 = static_cast<uint32_t>(base);
-            if (va <= base32 + txtRva + static_cast<uint32_t>(txt.size())) return false;
-            if (va - base32 >= 0x10000000u) return false;
-            uint32_t maybeMag = 0;
-            if (va >= 4 && ReadMem(hp, static_cast<uintptr_t>(va - 4), &maybeMag, 4) &&
-                (maybeMag == caveMagic || maybeMag == kCaveMagicCrm69 || maybeMag == kCaveMagicCrm68 || maybeMag == kCaveMagicCrm67 || maybeMag == kCaveMagicCrm66)) {
-                return false;
-            }
-            return true;
-        };
-        if (sRva && ReadMem(hp, base + sRva, b, 13) && b[0] == 0x55 && b[6] == 0xA3) {
-            uint32_t va = *reinterpret_cast<uint32_t*>(b + 7);
-            if (isValidDataVa(va)) return va - static_cast<uint32_t>(base);
-        }
-        if (gRva && ReadMem(hp, base + gRva, b, 6) && b[0] == 0xA1) {
-            uint32_t va = *reinterpret_cast<uint32_t*>(b + 1);
-            if (isValidDataVa(va)) return va - static_cast<uint32_t>(base);
-        }
-        return 0;
-    };
-
-    uint32_t fpsLimRva = extractFpsLimit(rGetFps, rSetFps);
-    if (!rSetFps && fpsLimRva) {
-        rSetFps = ResolveSetFpsFromLimitRva(txt.data(), txt.size(), txtRva, base, false, fpsLimRva);
-    }
-
-    uint32_t rWin10 = ScanAob(txt.data(), txt.size(), txtRva,
-        "55|B0 8B|01 EC|C3 81 EC ?? ?? 00 00 A1 ?? ?? ?? ?? 33 C5 89 45 FC 56 68 00 01 00 00 8D 85 ?? ?? FF FF C7 85 ?? ?? FF FF 1C 01 00 00", 0);
-
-    uint32_t updRoundfLen = 48;
-    uint32_t rUpdRoundf = ScanAob(txt.data(), txt.size(), txtRva,
-        "F3 0F 10 45 08 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? F3 0F 10 2D ?? ?? ?? ?? 0F 57 ?? F3 0F 59", 5);
-    if (!rUpdRoundf) {
-        rUpdRoundf = ScanAob(txt.data(), txt.size(), txtRva,
-            "F3 0F 10 45 08 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? F3 0F 10 2D ?? ?? ?? ?? 0F 57 ?? F3 0F 59", 5);
-        if (rUpdRoundf) updRoundfLen = 54;
-    }
-    uint32_t rUpdSnap1 = ScanAob(txt.data(), txt.size(), txtRva,
-        "0F 28 ?? 73 03 0F 57 ?? F3 0F 10 35 ?? ?? ?? ?? 0F 2F ?? 72 ?? 0F 28 C4 EB ?? F3 0F 59 CD F3 0F 58 C1 EB ?? F3 0F 10 35 ?? ?? ?? ?? F3 0F 10 0D", 8);
-    uint32_t rUpdSnap2 = rUpdSnap1 ? ResolveX86UpdSnap2(txt.data(), txt.size(), txtRva, rUpdSnap1) : 0;
-    uint32_t rUpdSnap3 = ScanAob(txt.data(), txt.size(), txtRva,
-        "F3 0F 11 44 24 ?? EB 08 F3 0F 10 35 ?? ?? ?? ?? F3 0F 10 ?? 24 ?? F3 0F 10 64 24 ?? 0F 2E ??", 8);
-    uint32_t rUpdRotSnap = ScanAob(txt.data(), txt.size(), txtRva,
-        "F3 0F 10 1F F3 0F 10 2D ?? ?? ?? ?? F3 0F 10 35 ?? ?? ?? ?? 0F 2E CB 9F F6 C4 44 0F 8B", 12);
-    uint32_t rUpdRotSnap2 = 0;
-    if (!rUpdRotSnap) {
-        auto rotHits = ScanAobAll(txt.data(), txt.size(), txtRva,
-            "0F 28 C8 F3 0F 5C CB 0F 2F CA 0F 28 D1 73 07 0F 57 15 ?? ?? ?? ?? F3 0F 10 ?? ?? ?? ?? ?? 0F 2F ?? 73 0C 0F 28 C1 F3 0F 59 45 ?? F3 0F 58 C3");
-        if (rotHits.size() == 2 && rotHits[1] > rotHits[0] && (rotHits[1] - rotHits[0]) < 0x300u) {
-            rUpdRotSnap = rotHits[0] + 22u;
-            rUpdRotSnap2 = rotHits[1] + 22u;
-        } else if (rotHits.size() == 1) {
-            rUpdRotSnap = rotHits[0] + 22u;
-        }
-    }
-    uint32_t rRotBr = ScanAob(txt.data(), txt.size(), txtRva,
-        "89 44 24 ?? 89 4C 24 ?? 75|74 ?? 80 BE ?? ?? 00 00 00 74 ?? F3 0F 10 5C 24 ?? F3 0F 10 54 24 ?? EB", 8);
-    uint32_t rRotAcc = ScanAob(txt.data(), txt.size(), txtRva,
-        "F3 0F 5E 8E ?? ?? 00 00 F3 0F 11 4C 24 ?? F3 0F 58|10 05 ?? ?? ?? ?? F3 0F 11 44 24 ?? 0F 28 E0", 14);
-
-    uint32_t rSilVisDup = ScanAob(txt.data(), txt.size(), txtRva,
-        "E8 ?? ?? ?? ?? 8B CF E8 ?? ?? ?? ?? 8B CF E8 ?? ?? ?? ?? 68 ?? ?? ?? ?? 8B CF E8 ?? ?? ?? ?? EB 17|2D 8D 45 ?? C6 45 ?? 00", 32);
-    uint32_t rSilAddDedup = ScanAob(txt.data(), txt.size(), txtRva,
-        "56 53 E8 ?? ?? ?? ?? 8B 73 24 83 C4 08 8B 36 80 7E 0D 00 0F 85 ?? ?? ?? ?? 80 7D ?? 00 BB|0F ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 66 8B 45 ?? 0F 57 C0 8B 7E 10", 25);
-    uint32_t rSilAddTail = ScanAob(txt.data(), txt.size(), txtRva,
-        "80 7E 0D 00 0F 84 ?? ?? ?? ?? 8B 5D ?? 80 7D ?? 00 75|EB 0B 6A 00 53 E8 ?? ?? ?? ?? 83 C4 08 5F 5E 5B 8B E5 5D C2 04 00", 17);
-    uint32_t rSilKeepCacheHeal = ScanAob(txt.data(), txt.size(), txtRva,
-        "3B 73 3C 74 03 89 73 3C 80 7B 34 00 75|EB 0C 8D 45 08 50 8D 4B 44 E8 ?? ?? ?? ?? 8B 4D ??", 12);
-    uint32_t rPrecacheCamo1 = ScanAob(txt.data(), txt.size(), txtRva,
-        "8B CE 6A 01 E8 ?? ?? ?? ?? 56 E8|90 ?? ?? ?? ?? 53 56 E8 ?? ?? ?? ?? 56 E8|90 ?? ?? ?? ?? 8B 8D ?? ?? FF FF 83 C4 10", 10);
-    uint32_t rPrecacheCamo2 = rPrecacheCamo1 ? ResolveX86PrecacheCamo2(txt.data(), txt.size(), txtRva, rPrecacheCamo1) : 0;
-
-    // 2. Tier 3 RSA 2048 signed remote hotfix manifest (ONLY invoked when 1+ required slot missed locally)
     bool skipWin10 = (sess && sess->skipWin10Patch);
-    auto hasAnyMissing = [&]() -> bool {
-        return !rSwitchT || !rLoopB || !rGetFps || !rSetFps || (!rWin10 && !skipWin10) ||
-               !rUpdRoundf || !rUpdSnap1 || !rUpdSnap2 || !rUpdSnap3 || !rUpdRotSnap ||
-               !rRotBr || !rRotAcc || !rSilVisDup || !rSilAddDedup || !rSilAddTail ||
-               !rPrecacheCamo1 || !rPrecacheCamo2;
-    };
-
-    if (manifestProvider && hasAnyMissing()) {
-        for (int pass = 0; pass < 2 && hasAnyMissing(); ++pass) {
-            SignedSigManifest mf{};
-            if (!manifestProvider(false, pass == 1, mf)) continue;
-            if (CompareSemver(mf.latestModVersion, kModVersion) > 0) {
-                report.newerVersionAvailable = mf.latestModVersion;
-            }
-            auto trySlot = [&](uint32_t& dst, const char* slotName) {
-                if (dst) return;
-                uint32_t cand = EvaluateManifestRulesForSlot(txt.data(), txt.size(), txtRva, mf, slotName);
-                if (cand) {
-                    dst = cand;
-                    report.usedRemoteHotfix = true;
-                }
-            };
-            trySlot(rSwitchT, "SwitchT");
-            trySlot(rLoopB, "LoopB");
-            trySlot(rGetFps, "GetFps");
-            trySlot(rSetFps, "SetFps");
-            trySlot(rWin10, "Win10");
-            trySlot(rUpdRoundf, "UpdRoundf");
-            trySlot(rUpdSnap1, "UpdSnap1");
-            if (!rUpdSnap2 && rUpdSnap1) {
-                rUpdSnap2 = ResolveX86UpdSnap2(txt.data(), txt.size(), txtRva, rUpdSnap1);
-            }
-            trySlot(rUpdSnap2, "UpdSnap2");
-            trySlot(rUpdSnap3, "UpdSnap3");
-            trySlot(rUpdRotSnap, "UpdRotSnap");
-            trySlot(rRotBr, "RotBr");
-            trySlot(rRotAcc, "RotAcc");
-            trySlot(rSilVisDup, "SilVisDup");
-            trySlot(rSilAddDedup, "SilAddDedup");
-            trySlot(rSilAddTail, "SilAddTail");
-            trySlot(rPrecacheCamo1, "PrecacheCamo1");
-            if (!rPrecacheCamo2 && rPrecacheCamo1) {
-                rPrecacheCamo2 = ResolveX86PrecacheCamo2(txt.data(), txt.size(), txtRva, rPrecacheCamo1);
-            }
-            trySlot(rPrecacheCamo2, "PrecacheCamo2");
-
-            if (!rGetFps && rLoopB) {
-                rGetFps = ResolveGetFpsNearLoopB(txt.data(), txt.size(), txtRva, base, false, rLoopB);
-            }
-            if (!fpsLimRva) fpsLimRva = extractFpsLimit(rGetFps, rSetFps);
-            if (!rSetFps && fpsLimRva) {
-                rSetFps = ResolveSetFpsFromLimitRva(txt.data(), txt.size(), txtRva, base, false, fpsLimRva);
-            }
-        }
-    }
-
-    if (!fpsLimRva) fpsLimRva = extractFpsLimit(rGetFps, rSetFps);
+    PatchSitesX86 s = ResolvePatchSitesX86(hp, base, txt, txtRva, iat, caveMagic, skipWin10, report, manifestProvider);
+    uint32_t rSwitchT = s.rSwitchT;
+    uint32_t rLoopB = s.rLoopB;
+    uint32_t rPresentBuf = s.rPresentBuf;
+    uint32_t rGetFps = s.rGetFps;
+    uint32_t rSetFps = s.rSetFps;
+    uint32_t fpsLimRva = s.fpsLimRva;
+    uint32_t rWin10 = s.rWin10;
+    uint32_t updRoundfLen = s.updRoundfLen;
+    uint32_t rUpdRoundf = s.rUpdRoundf;
+    uint32_t rUpdSnap1 = s.rUpdSnap1;
+    uint32_t rUpdSnap2 = s.rUpdSnap2;
+    uint32_t rUpdSnap3 = s.rUpdSnap3;
+    uint32_t rUpdRotSnap = s.rUpdRotSnap;
+    uint32_t rUpdRotSnap2 = s.rUpdRotSnap2;
+    uint32_t rRotBr = s.rRotBr;
+    uint32_t rRotAcc = s.rRotAcc;
+    uint32_t rSilVisDup = s.rSilVisDup;
+    uint32_t rSilAddDedup = s.rSilAddDedup;
+    uint32_t rSilAddTail = s.rSilAddTail;
+    uint32_t rSilKeepCacheHeal = s.rSilKeepCacheHeal;
+    uint32_t rPrecacheCamo1 = s.rPrecacheCamo1;
+    uint32_t rPrecacheCamo2 = s.rPrecacheCamo2;
 
     // 3. Apply Core FPS Unlock & Win10 patches atomically (IP-safe freeze across ALL multi-byte sites)
     DWORD targetPid = sess ? sess->pid : GetProcessId(hp);

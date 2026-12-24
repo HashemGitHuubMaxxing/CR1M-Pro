@@ -153,11 +153,11 @@ int main(int argc, char* argv[]) {
 
     // [1/5] License / Free Test Drive & AuthProof capability minting
     AuthSession auth;
-    std::optional<AuthProof> proof = EnsureAuthOrTrial(nonInteractive, auth, trialJustEnded, trialStoreHint);
+    std::optional<AuthProof> proof = EnsureAuthOrTrial(nonInteractive, auth, trialJustEnded, trialStoreHint, &hSingleInstMutex);
     if (!proof || !proof->isValid()) {
         releaseSingleInstMutex();
         ReleaseHighResTimerPeriod();
-        return 1;
+        return auth.otaLaunched ? 0 : 1;
     }
     if (auth.licensed) {
         ConPrint(TR("  [1/5] License Verified      : Active (",
@@ -483,9 +483,133 @@ int main(int argc, char* argv[]) {
             UmdVendor liveUmd = DetectProcessLoadedUmdVendor(pid);
             SwapTokenState liveExeSwapBefore = SwapTokenState::Missing;
             bool regOk = false;
+
+            liveExePath.clear();
+            {
+                wchar_t curExePath[MAX_PATH * 2]{};
+                DWORD curExeLen = static_cast<DWORD>(sizeof(curExePath) / sizeof(curExePath[0]));
+                if (QueryFullProcessImageNameW(hProc, 0, curExePath, &curExeLen) && curExeLen > 0) {
+                    liveExePath = curExePath;
+                }
+            }
+
             if (auth.trialActive) {
+                // Strictly read only pipeline & AOB preflight BEFORE server trial lease or ANY memory/registry writes!
+                SwapTokenState curExeSwapReadOnly = !liveExePath.empty()
+                    ? InspectSwapEffectToken(ReadExeGpuPreferences(liveExePath))
+                    : SwapTokenState::Missing;
+                if (!exeSwapCaptured) {
+                    exeSwapBefore = curExeSwapReadOnly;
+                    exeSwapCaptured = true;
+                }
+                bool preOsFlipConfirmed = false;
+                if (prePlan.allowSwapEffectUpgradeWrite) {
+                    SwapTokenState curGlobalSwap = InspectSwapEffectToken(ReadWinVrrReg());
+                    preOsFlipConfirmed = IsOsFlipEffectivelyEnabled(curExeSwapReadOnly, curGlobalSwap);
+                }
+                activePlan = ResolveDisplayPipelinePolicy(
+                    makePolicyInput(sessionPipelineOverride, exeSwapBefore, preOsFlipConfirmed, isAttachedRun, liveUmd, false));
+                sess.skipWin10Patch = activePlan.skipWin10Patch;
+
+                txtBuf.assign(textSz, 0);
+                SIZE_T br = 0;
+                if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(baseAddr + textRva),
+                                       txtBuf.data(), textSz, &br) ||
+                    br < textSz / 2) {
+                    CloseHandle(hProc);
+                    hProc = NULL;
+                    lastExitCode = 1;
+                    break;
+                }
+                rdata = RdataSlice{};
+                if (rdataRva && rdataSz > 0 && rdataSz <= 32u * 1024u * 1024u) {
+                    rdata.rva = rdataRva;
+                    rdata.bytes.assign(rdataSz, 0);
+                    SIZE_T rbr = 0;
+                    if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(baseAddr + rdataRva),
+                                           rdata.bytes.data(), rdataSz, &rbr) ||
+                        rbr < rdataSz / 2) {
+                        rdata = RdataSlice{};
+                    }
+                }
+                iat = ResolveKernel32Iat(hProc, baseAddr, is64, impRva, impSz);
+
+                PatchReport preflightRep{};
+                bool preflightOk = is64
+                    ? PreflightCheckCoreSignaturesX64(hProc, baseAddr, txtBuf, textRva, iat,
+                                                      sess.skipWin10Patch, preflightRep, *proof, &LoadOrFetchSignedSigManifest)
+                    : PreflightCheckCoreSignaturesX86(hProc, baseAddr, txtBuf, textRva, iat,
+                                                      sess.skipWin10Patch, preflightRep, *proof, &LoadOrFetchSignedSigManifest);
+                if (!preflightOk) {
+                    trialGuardAborted = true;
+                    SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
+                    ConPrint(TR("\n  [FAILED] This game update changed core engine signatures; Test Drive paused safely.\n",
+                                "\n  [\xD0\x9E\xD0\xA8\xD0\x98\xD0\x91\xD0\x9A\xD0\x90] \xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x8B \xD0\xB8\xD0\xB7\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xBB\xD0\xBE \xD1\x81\xD0\xB8\xD0\xB3\xD0\xBD\xD0\xB0\xD1\x82\xD1\x83\xD1\x80\xD1\x8B \xD0\xB4\xD0\xB2\xD0\xB8\xD0\xB6\xD0\xBA\xD0\xB0; \xD1\x82\xD0\xB5\xD1\x81\xD1\x82 \xD0\xB1\xD0\xB5\xD0\xB7\xD0\xBE\xD0\xBF\xD0\xB0\xD1\x81\xD0\xBD\xD0\xBE \xD0\xBE\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD.\n"));
+                    SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+                    ConPrint(TR("  -> Trial Protection    : Zero patches applied (0 minutes used).\n",
+                                "  -> \xD0\x97\xD0\xB0\xD1\x89\xD0\xB8\xD1\x82\xD0\xB0 \xD1\x82\xD1\x80\xD0\xB8\xD0\xB0\xD0\xBB\xD0\xB0      : \xD0\x9F\xD0\xB0\xD1\x82\xD1\x87\xD0\xB8 \xD0\xBD\xD0\xB5 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD1\x8F\xD0\xBB\xD0\xB8\xD1\x81\xD1\x8C (0 \xD0\xBC\xD0\xB8\xD0\xBD\xD1\x83\xD1\x82 \xD0\xBF\xD0\xBE\xD1\x82\xD1\x80\xD0\xB0\xD1\x87\xD0\xB5\xD0\xBD\xD0\xBE).\n"));
+                    SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
+                    if (!preflightRep.newerVersionAvailable.empty()) {
+                        ConPrint(TR("  -> Update Available    : CR1M Pro Mod v",
+                                    "  -> \xD0\x94\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xBD\xD0\xBE \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 : CR1M Pro Mod v") +
+                                 preflightRep.newerVersionAvailable + "\n");
+                    }
+                    ConPrint(TR("  -> Check for updates   : https://cr1m.net/buy\n\n",
+                                "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/buy\n\n"));
+                    SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+                    lastExitCode = 2;
+                    break;
+                }
+
+                // Acquire server authoritative Test Drive lease BEFORE writing a single byte to Blitz or Registry!
+                ServerTrialStatus beginSt = BeginServerTrialSession(auth.hb, &GetWatchdogHttpClient());
+                if (!beginSt.networkOk || beginSt.expired || beginSt.updateRequired || beginSt.sessionId.empty()) {
+                    trialGuardAborted = true;
+                    trialBudgetAborted = true;
+                    SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
+                    if (beginSt.updateRequired) {
+                        ConPrint(TR("\n  [!] Update required to start Free Test Drive: download the latest CR1M Pro.zip at https://cr1m.net/buy.\n\n",
+                                    "\n  [!] \xD0\xA2\xD1\x80\xD0\xB5\xD0\xB1\xD1\x83\xD0\xB5\xD1\x82\xD1\x81\xD1\x8F \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x82\xD0\xB5\xD1\x81\xD1\x82 \xD0\xB4\xD1\x80\xD0\xB0\xD0\xB9\xD0\xB2\xD0\xB0: \xD1\x81\xD0\xBA\xD0\xB0\xD1\x87\xD0\xB0\xD0\xB9\xD1\x82\xD0\xB5 \xD1\x81\xD0\xB2\xD0\xB5\xD0\xB6\xD0\xB8\xD0\xB9 CR1M Pro.zip \xD0\xBD\xD0\xB0 https://cr1m.net/buy.\n\n"));
+                    } else if (!beginSt.networkOk) {
+                        ConPrint(TR("\n  [!] Could not confirm Test Drive session with cr1m.net (no patches applied).\n\n",
+                                    "\n  [!] \xD0\x9D\xD0\xB5 \xD1\x83\xD0\xB4\xD0\xB0\xD0\xBB\xD0\xBE\xD1\x81\xD1\x8C \xD0\xBF\xD0\xBE\xD0\xB4\xD1\x82\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB4\xD0\xB8\xD1\x82\xD1\x8C \xD1\x81\xD0\xB5\xD1\x81\xD1\x81\xD0\xB8\xD1\x8E \xD1\x82\xD0\xB5\xD1\x81\xD1\x82 \xD0\xB4\xD1\x80\xD0\xB0\xD0\xB9\xD0\xB2\xD0\xB0 \xD1\x81 cr1m.net (\xD0\xBF\xD0\xB0\xD1\x82\xD1\x87\xD0\xB8 \xD0\xBD\xD0\xB5 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD1\x8F\xD0\xBB\xD0\xB8\xD1\x81\xD1\x8C).\n\n"));
+                    } else if (beginSt.blockedByIpLimit) {
+                        ConPrint(TR("\n  [!] Network Free Test Drive device limit reached (no patches applied). Get a key at https://cr1m.net/buy.\n\n",
+                                    "\n  [!] \xD0\x94\xD0\xBE\xD1\x81\xD1\x82\xD0\xB8\xD0\xB3\xD0\xBD\xD1\x83\xD1\x82 \xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x83\xD1\x81\xD1\x82\xD1\x80\xD0\xBE\xD0\xB9\xD1\x81\xD1\x82\xD0\xB2 \xD1\x82\xD0\xB5\xD1\x81\xD1\x82 \xD0\xB4\xD1\x80\xD0\xB0\xD0\xB9\xD0\xB2\xD0\xB0 \xD0\xB2 \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB9 \xD1\x81\xD0\xB5\xD1\x82\xD0\xB8 (\xD0\xBF\xD0\xB0\xD1\x82\xD1\x87\xD0\xB8 \xD0\xBD\xD0\xB5 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD1\x8F\xD0\xBB\xD0\xB8\xD1\x81\xD1\x8C). https://cr1m.net/buy\n\n"));
+                    } else if (beginSt.blockedByRevokedLicense) {
+                        ConPrint(TR("\n  [!] Free Test Drive is unavailable on revoked license hardware (no patches applied).\n\n",
+                                    "\n  [!] \xD0\x91\xD0\xB5\xD1\x81\xD0\xBF\xD0\xBB\xD0\xB0\xD1\x82\xD0\xBD\xD1\x8B\xD0\xB9 \xD1\x82\xD0\xB5\xD1\x81\xD1\x82 \xD0\xB4\xD1\x80\xD0\xB0\xD0\xB9\xD0\xB2 \xD0\xBD\xD0\xB5\xD0\xB4\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xB5\xD0\xBD \xD0\xBD\xD0\xB0 \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC \xD0\x9F\xD0\x9A (\xD0\xBF\xD0\xB0\xD1\x82\xD1\x87\xD0\xB8 \xD0\xBD\xD0\xB5 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD1\x8F\xD0\xBB\xD0\xB8\xD1\x81\xD1\x8C).\n\n"));
+                    } else {
+                        trialSessionExpired = true;
+                        SaveLocalTrialUsedSeconds(auth.trialKeyId, TRIAL_BUDGET_SECONDS);
+                        ConPrint(TR("\n  [!] 15 minute Free Test Drive budget reached (no patches applied).\n\n",
+                                    "\n  [!] 15 \xD0\xBC\xD0\xB8\xD0\xBD\xD1\x83\xD1\x82\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x82\xD0\xB5\xD1\x81\xD1\x82 \xD0\xB4\xD1\x80\xD0\xB0\xD0\xB9\xD0\xB2\xD0\xB0 \xD0\xB8\xD1\x81\xD1\x87\xD0\xB5\xD1\x80\xD0\xBF\xD0\xB0\xD0\xBD (\xD0\xBF\xD0\xB0\xD1\x82\xD1\x87\xD0\xB8 \xD0\xBD\xD0\xB5 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD1\x8F\xD0\xBB\xD0\xB8\xD1\x81\xD1\x8C).\n\n"));
+                    }
+                    SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+                    lastExitCode = 2;
+                    break;
+                }
+                auth.trialUsedSec = std::max(auth.trialUsedSec, beginSt.usedSeconds);
+                if (auth.trialUsedSec >= TRIAL_BUDGET_SECONDS) {
+                    SyncServerTrialUsageEx(auth.hb, beginSt.sessionId, TRIAL_BUDGET_SECONDS, true,
+                                           &GetWatchdogHttpClient(), 1000, 1200);
+                    trialGuardAborted = true;
+                    trialBudgetAborted = true;
+                    trialSessionExpired = true;
+                    SaveLocalTrialUsedSeconds(auth.trialKeyId, TRIAL_BUDGET_SECONDS);
+                    SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
+                    ConPrint(TR("\n  [!] 15 minute Free Test Drive budget reached (no patches applied).\n\n",
+                                "\n  [!] 15 \xD0\xBC\xD0\xB8\xD0\xBD\xD1\x83\xD1\x82\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x82\xD0\xB5\xD1\x81\xD1\x82 \xD0\xB4\xD1\x80\xD0\xB0\xD0\xB9\xD0\xB2\xD0\xB0 \xD0\xB8\xD1\x81\xD1\x87\xD0\xB5\xD1\x80\xD0\xBF\xD0\xB0\xD0\xBD (\xD0\xBF\xD0\xB0\xD1\x82\xD1\x87\xD0\xB8 \xD0\xBD\xD0\xB5 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD1\x8F\xD0\xBB\xD0\xB8\xD1\x81\xD1\x8C).\n\n"));
+                    SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+                    lastExitCode = 2;
+                    break;
+                }
+                auth.trialRemainingSec = TRIAL_BUDGET_SECONDS - auth.trialUsedSec;
+                auth.trialSessionId = beginSt.sessionId;
+                SaveLocalTrialUsedSeconds(auth.trialKeyId, auth.trialUsedSec);
                 ArmTrialCloseRevert(&sess, &auth, &(*proof));
             }
+
             AcquireHighResTimerPeriod();
             ApplySystemPerformanceOptimizations(hProc, pid, &sess, prePlan.allowSwapEffectUpgradeWrite,
                                                 &liveExeSwapBefore, &regOk);
@@ -495,14 +619,6 @@ int main(int argc, char* argv[]) {
             }
 
             bool osFlipConfirmed = false;
-            liveExePath.clear();
-            {
-                wchar_t curExePath[MAX_PATH * 2]{};
-                DWORD curExeLen = static_cast<DWORD>(sizeof(curExePath) / sizeof(curExePath[0]));
-                if (QueryFullProcessImageNameW(hProc, 0, curExePath, &curExeLen) && curExeLen > 0) {
-                    liveExePath = curExePath;
-                }
-            }
             if (prePlan.allowSwapEffectUpgradeWrite) {
                 SwapTokenState curExeSwap = !liveExePath.empty()
                     ? InspectSwapEffectToken(ReadExeGpuPreferences(liveExePath))
@@ -515,31 +631,31 @@ int main(int argc, char* argv[]) {
                 makePolicyInput(sessionPipelineOverride, exeSwapBefore, osFlipConfirmed, isAttachedRun, liveUmd, false));
             sess.skipWin10Patch = activePlan.skipWin10Patch;
 
-            txtBuf.assign(textSz, 0);
-            SIZE_T br = 0;
-            if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(baseAddr + textRva),
-                                   txtBuf.data(), textSz, &br) ||
-                br < textSz / 2) {
-                DisarmTrialCloseRevert();
-                if (auth.trialActive) RevertModEffects(sess);
-                else ReleaseHighResTimerPeriod();
-                CloseHandle(hProc);
-                hProc = NULL;
-                lastExitCode = 1;
-                break;
-            }
-            rdata = RdataSlice{};
-            if (rdataRva && rdataSz > 0 && rdataSz <= 32u * 1024u * 1024u) {
-                rdata.rva = rdataRva;
-                rdata.bytes.assign(rdataSz, 0);
-                SIZE_T rbr = 0;
-                if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(baseAddr + rdataRva),
-                                       rdata.bytes.data(), rdataSz, &rbr) ||
-                    rbr < rdataSz / 2) {
-                    rdata = RdataSlice{};
+            if (!auth.trialActive) {
+                txtBuf.assign(textSz, 0);
+                SIZE_T br = 0;
+                if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(baseAddr + textRva),
+                                       txtBuf.data(), textSz, &br) ||
+                    br < textSz / 2) {
+                    ReleaseHighResTimerPeriod();
+                    CloseHandle(hProc);
+                    hProc = NULL;
+                    lastExitCode = 1;
+                    break;
                 }
+                rdata = RdataSlice{};
+                if (rdataRva && rdataSz > 0 && rdataSz <= 32u * 1024u * 1024u) {
+                    rdata.rva = rdataRva;
+                    rdata.bytes.assign(rdataSz, 0);
+                    SIZE_T rbr = 0;
+                    if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(baseAddr + rdataRva),
+                                           rdata.bytes.data(), rdataSz, &rbr) ||
+                        rbr < rdataSz / 2) {
+                        rdata = RdataSlice{};
+                    }
+                }
+                iat = ResolveKernel32Iat(hProc, baseAddr, is64, impRva, impSz);
             }
-            iat = ResolveKernel32Iat(hProc, baseAddr, is64, impRva, impSz);
 
             const RdataSlice* rdataPtr = rdata.bytes.empty() ? nullptr : &rdata;
             allOk = is64
@@ -555,10 +671,15 @@ int main(int argc, char* argv[]) {
             activePlan = ResolveDisplayPipelinePolicy(
                 makePolicyInput(sessionPipelineOverride, exeSwapBefore, osFlipConfirmed, isAttachedRun, liveUmd, sess.legacyWin10Patched));
 
-            // Safeguard: never consume Free Test Drive minutes if core FPS or Frame Pacer failed
+            // Safeguard: never charge Free Test Drive time or unclean exit strikes if core FPS or Frame Pacer failed during patch write
             if (auth.trialActive && (!report.fpsCoreOk || !report.pacerOk)) {
                 DisarmTrialCloseRevert();
                 RevertModEffects(sess);
+                if (!auth.trialSessionId.empty()) {
+                    SyncServerTrialUsageEx(auth.hb, auth.trialSessionId, auth.trialUsedSec, true,
+                                           &GetWatchdogHttpClient(), 1000, 1200);
+                    auth.trialSessionId.clear();
+                }
                 trialGuardAborted = true;
                 SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
                 ConPrint(TR("\n  [FAILED] This game update changed core engine signatures; Test Drive paused safely.\n",
@@ -572,54 +693,11 @@ int main(int argc, char* argv[]) {
                                 "  -> \xD0\x94\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xBD\xD0\xBE \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 : CR1M Pro Mod v") +
                              report.newerVersionAvailable + "\n");
                 }
-                ConPrint(TR("  -> Check for updates   : https://cr1m.net/test-drive\n\n",
-                            "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/test-drive\n\n"));
+                ConPrint(TR("  -> Check for updates   : https://cr1m.net/buy\n\n",
+                            "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/buy\n\n"));
                 SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
                 lastExitCode = 2;
                 break;
-            }
-
-            // Open server-authoritative Test Drive session lease ONLY after patches succeed
-            if (auth.trialActive) {
-                ServerTrialStatus beginSt = BeginServerTrialSession(auth.hb, &GetWatchdogHttpClient());
-                if (!beginSt.networkOk || beginSt.expired) {
-                    DisarmTrialCloseRevert();
-                    RevertModEffects(sess);
-                    trialGuardAborted = true;
-                    trialBudgetAborted = true;
-                    SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
-                    if (!beginSt.networkOk) {
-                        ConPrint(TR("\n  [!] Could not confirm Test Drive session with cr1m.net — all temporary hooks reverted safely.\n\n",
-                                    "\n  [!] \xD0\x9D\xD0\xB5 \xD1\x83\xD0\xB4\xD0\xB0\xD0\xBB\xD0\xBE\xD1\x81\xD1\x8C \xD0\xBF\xD0\xBE\xD0\xB4\xD1\x82\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB4\xD0\xB8\xD1\x82\xD1\x8C \xD1\x81\xD0\xB5\xD1\x81\xD1\x81\xD0\xB8\xD1\x8E \xD1\x82\xD0\xB5\xD1\x81\xD1\x82-\xD0\xB4\xD1\x80\xD0\xB0\xD0\xB9\xD0\xB2\xD0\xB0 \xD1\x81 cr1m.net \xE2\x80\x94 \xD0\xBF\xD0\xB0\xD1\x82\xD1\x87\xD0\xB8 \xD0\xB1\xD0\xB5\xD0\xB7\xD0\xBE\xD0\xBF\xD0\xB0\xD1\x81\xD0\xBD\xD0\xBE \xD0\xBE\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB5\xD0\xBD\xD1\x8B.\n\n"));
-                    } else {
-                        trialSessionExpired = true;
-                        SaveLocalTrialUsedSeconds(auth.trialKeyId, TRIAL_BUDGET_SECONDS);
-                        ConPrint(TR("\n  [!] 15-minute Free Test Drive budget reached — all temporary hooks reverted safely.\n\n",
-                                    "\n  [!] 15-\xD0\xBC\xD0\xB8\xD0\xBD\xD1\x83\xD1\x82\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x82\xD0\xB5\xD1\x81\xD1\x82-\xD0\xB4\xD1\x80\xD0\xB0\xD0\xB9\xD0\xB2\xD0\xB0 \xD0\xB8\xD1\x81\xD1\x87\xD0\xB5\xD1\x80\xD0\xBF\xD0\xB0\xD0\xBD \xE2\x80\x94 \xD0\xBF\xD0\xB0\xD1\x82\xD1\x87\xD0\xB8 \xD0\xB1\xD0\xB5\xD0\xB7\xD0\xBE\xD0\xBF\xD0\xB0\xD1\x81\xD0\xBD\xD0\xBE \xD0\xBE\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB5\xD0\xBD\xD1\x8B.\n\n"));
-                    }
-                    SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
-                    lastExitCode = 2;
-                    break;
-                }
-                auth.trialUsedSec = std::max(auth.trialUsedSec, beginSt.usedSeconds);
-                if (auth.trialUsedSec >= TRIAL_BUDGET_SECONDS) {
-                    DisarmTrialCloseRevert();
-                    RevertModEffects(sess);
-                    trialGuardAborted = true;
-                    trialBudgetAborted = true;
-                    trialSessionExpired = true;
-                    SaveLocalTrialUsedSeconds(auth.trialKeyId, TRIAL_BUDGET_SECONDS);
-                    SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
-                    ConPrint(TR("\n  [!] 15-minute Free Test Drive budget reached — all temporary hooks reverted safely.\n\n",
-                                "\n  [!] 15-\xD0\xBC\xD0\xB8\xD0\xBD\xD1\x83\xD1\x82\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x82\xD0\xB5\xD1\x81\xD1\x82-\xD0\xB4\xD1\x80\xD0\xB0\xD0\xB9\xD0\xB2\xD0\xB0 \xD0\xB8\xD1\x81\xD1\x87\xD0\xB5\xD1\x80\xD0\xBF\xD0\xB0\xD0\xBD \xE2\x80\x94 \xD0\xBF\xD0\xB0\xD1\x82\xD1\x87\xD0\xB8 \xD0\xB1\xD0\xB5\xD0\xB7\xD0\xBE\xD0\xBF\xD0\xB0\xD1\x81\xD0\xBD\xD0\xBE \xD0\xBE\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB5\xD0\xBD\xD1\x8B.\n\n"));
-                    SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
-                    lastExitCode = 2;
-                    break;
-                }
-                auth.trialRemainingSec = TRIAL_BUDGET_SECONDS - auth.trialUsedSec;
-                auth.trialSessionId = beginSt.sessionId;
-                ArmTrialCloseRevert(&sess, &auth, &(*proof));
-                SaveLocalTrialUsedSeconds(auth.trialKeyId, auth.trialUsedSec);
             }
 
             if (allOk && report.failCount == 0) {
@@ -636,8 +714,8 @@ int main(int argc, char* argv[]) {
                     ConPrint(TR("  -> Update Available    : CR1M Pro Mod v",
                                 "  -> \xD0\x94\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xBD\xD0\xBE \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 : CR1M Pro Mod v") +
                              report.newerVersionAvailable + "\n");
-                    ConPrint(TR("  -> Check for updates   : https://cr1m.net/test-drive\n",
-                                "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/test-drive\n"));
+                    ConPrint(TR("  -> Check for updates   : https://cr1m.net/buy\n",
+                                "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/buy\n"));
                 }
                 ConPrint("\n");
             } else {
@@ -692,8 +770,8 @@ int main(int argc, char* argv[]) {
                                 "  -> \xD0\x94\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xBD\xD0\xBE \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 : CR1M Pro Mod v") +
                              report.newerVersionAvailable + "\n");
                 }
-                ConPrint(TR("  -> Check for updates   : https://cr1m.net/test-drive\n\n",
-                            "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/test-drive\n\n"));
+                ConPrint(TR("  -> Check for updates   : https://cr1m.net/buy\n\n",
+                            "  -> \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F : https://cr1m.net/buy\n\n"));
             }
             SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
             lastExitCode = (allOk && report.failCount == 0) ? 0 : 2;
@@ -792,8 +870,8 @@ int main(int argc, char* argv[]) {
                 ConPrint(TR("\n\n  [!] 15-MINUTE FREE TEST DRIVE ENDED - ALL MOD EFFECTS STOPPED\n",
                             "\n\n  [!] 15-\xD0\x9C\xD0\x98\xD0\x9D\xD0\xA3\xD0\xA2\xD0\x9D\xD0\xAB\xD0\x99 \xD0\xA2\xD0\x95\xD0\xA1\xD0\xA2-\xD0\x94\xD0\xA0\xD0\x90\xD0\x99\xD0\x92 \xD0\x97\xD0\x90\xD0\x92\xD0\x95\xD0\xA0\xD0\xA8\xD0\x81\xD0\x9D \xE2\x80\x94 \xD0\x92\xD0\xA1\xD0\x95 \xD0\xAD\xD0\xA4\xD0\xA4\xD0\x95\xD0\x9A\xD0\xA2\xD0\xAB \xD0\x9E\xD0\xA2\xD0\x9A\xD0\x9B\xD0\xAE\xD0\xA7\xD0\x95\xD0\x9D\xD0\xAB\n"));
                 SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
-                ConPrint(TR("  Get your license key at: https://cr1m.net/test-drive\n  Press ENTER to close: ",
-                            "  \xD0\x9F\xD0\xBE\xD0\xBB\xD1\x83\xD1\x87\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87: https://cr1m.net/test-drive\n  \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 ENTER \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4\xD0\xB0: "));
+                ConPrint(TR("  Get your license key at: https://cr1m.net/buy\n  Press ENTER to close: ",
+                            "  \xD0\x9F\xD0\xBE\xD0\xBB\xD1\x83\xD1\x87\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87: https://cr1m.net/buy\n  \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 ENTER \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4\xD0\xB0: "));
                 std::string dummy;
                 std::getline(std::cin, dummy);
             }

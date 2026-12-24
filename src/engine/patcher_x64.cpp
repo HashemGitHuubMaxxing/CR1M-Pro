@@ -78,49 +78,62 @@ uint32_t FollowE8Call(const std::vector<uint8_t>& txt, uint32_t txtRva, uint32_t
     return static_cast<uint32_t>(target);
 }
 
-} // namespace
+struct PatchSitesX64 {
+    uint32_t rSwitchT = 0;
+    uint32_t rLoopB = 0;
+    uint32_t rPresentBuf = 0;
+    uint32_t rGetFps = 0;
+    uint32_t fpsLimRva = 0;
+    uint32_t rSetFps = 0;
+    uint32_t rWin10 = 0;
+    uint32_t rUpdSnap = 0;
+    uint32_t rUpdRotSnap = 0;
+    uint32_t rUpdRoundf = 0;
+    uint32_t rRotBr = 0;
+    uint32_t rRotAcc = 0;
+    uint32_t rSilVisDup = 0;
+    uint32_t rSilAddDedup = 0;
+    uint32_t rSilKeepCacheHeal = 0;
+    uint32_t rPrecacheCamo1 = 0;
+    uint32_t rPrecacheCamo2 = 0;
+};
 
-bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt, uint32_t txtRva,
-                     const Kernel32Iat& iat, uint32_t targetFps, PatchReport& report,
-                     const AuthProof& proof, ModSessionState* sess,
-                     const RdataSlice* rdata, SigManifestProvider manifestProvider) {
-    report = PatchReport{};
-    if (!proof.isValid()) return false;
-    const uint32_t caveMagic = proof.deriveCaveMagic();
-    if (caveMagic == 0) return false;
+PatchSitesX64 ResolvePatchSitesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt, uint32_t txtRva,
+                                   const Kernel32Iat& iat, uint32_t caveMagic, bool skipWin10,
+                                   PatchReport& report, SigManifestProvider manifestProvider) {
+    PatchSitesX64 s{};
 
-    // 1. Tier 1 hardened primary AOBs + Tier 2 local structural fallbacks
-    uint32_t rSwitchT = ScanAob(txt.data(), txt.size(), txtRva,
+    // 1. Tier 1 hardened primary AOBs + Tier 2 local structural fallbacks (strictly read only)
+    s.rSwitchT = ScanAob(txt.data(), txt.size(), txtRva,
         "8B 7C 24 ?? 83 F8 01 75 ?? BF 3C 00 00 00 E9 ?? ?? 00 00 83 F8 02 75 ?? BF|E9 ?? ?? ?? ?? E9 ?? ?? 00 00 E8", 24);
-    if (!rSwitchT) {
-        rSwitchT = ScanAob(txt.data(), txt.size(), txtRva,
+    if (!s.rSwitchT) {
+        s.rSwitchT = ScanAob(txt.data(), txt.size(), txtRva,
             "83 F8 01 75 ?? BF 3C 00 00 00 E9 ?? ?? 00 00 83 F8 02 75 ?? BF|E9 ?? ?? ?? ?? E9 ?? ?? 00 00", 20);
     }
 
-    uint32_t rLoopB = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rLoopB = ScanAob(txt.data(), txt.size(), txtRva,
         "B8 E8 03 00 00 99 F7 ?? 8B D8 2B D9 83 FB 01 41 0F 4C ?? E8 ?? ?? ?? ?? 84 C0 74 ?? 8B CB FF|E8", 30);
-    if (!rLoopB) {
-        rLoopB = ScanAob(txt.data(), txt.size(), txtRva,
+    if (!s.rLoopB) {
+        s.rLoopB = ScanAob(txt.data(), txt.size(), txtRva,
             "B8 E8 03 00 00 99 41 F7 ?? 8B D8 2B D9 83 FB 01 41 0F 4C ?? E8 ?? ?? ?? ?? 84 C0 74 ?? 8B CB FF|E8", 31);
     }
-    if (!rLoopB) {
-        rLoopB = ResolveLoopBByIat(txt.data(), txt.size(), txtRva, base, true, iat.pSleepRva, hp, caveMagic);
+    if (!s.rLoopB) {
+        s.rLoopB = ResolveLoopBByIat(txt.data(), txt.size(), txtRva, base, true, iat.pSleepRva, hp, caveMagic);
     }
-    uint32_t rPresentBuf = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rPresentBuf = ScanAob(txt.data(), txt.size(), txtRva,
         "8B 15 ?? ?? ?? ?? D1 EA 83 E2 01 ?? ?? ?? ?? ?? ?? 45|E8 33|?? C0|?? FF|?? 50|?? 40|??", 17);
 
-    uint32_t rGetFps = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rGetFps = ScanAob(txt.data(), txt.size(), txtRva,
         "24 50 48 83 C4 20 41 5F 41 5E 5F C3 8B C6 EB E3 8B 05 ?? ?? ?? ?? C3 CC CC CC CC CC CC CC CC CC 8B|B8 ?? ?? ?? ?? ?? C3|90 CC CC CC CC CC CC CC CC CC 40 53 48 83 EC 20 8B 0D", 32);
-    if (!rGetFps) {
+    if (!s.rGetFps) {
         uint32_t callSite = ScanAob(txt.data(), txt.size(), txtRva,
             "FF 83 48 01 00 00 E8 ?? ?? ?? ?? 8B F0 48 8D 4D E0", 6);
-        rGetFps = FollowE8Call(txt, txtRva, callSite);
+        s.rGetFps = FollowE8Call(txt, txtRva, callSite);
     }
-    if (!rGetFps && rLoopB) {
-        rGetFps = ResolveGetFpsNearLoopB(txt.data(), txt.size(), txtRva, base, true, rLoopB);
+    if (!s.rGetFps && s.rLoopB) {
+        s.rGetFps = ResolveGetFpsNearLoopB(txt.data(), txt.size(), txtRva, base, true, s.rLoopB);
     }
 
-    uint32_t fpsLimRva = 0;
     auto isLikelyModuleDataRva = [&](int64_t candRva) -> bool {
         if (candRva <= static_cast<int64_t>(txtRva + txt.size()) || candRva >= 0x10000000LL) return false;
         uint32_t maybeMag = 0;
@@ -131,29 +144,29 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         return true;
     };
     auto extractLimitFromGetSet = [&](uint32_t gRva, uint32_t sRva) {
-        if (!fpsLimRva && sRva) {
+        if (!s.fpsLimRva && sRva) {
             uint8_t b[7]{};
             if (ReadMem(hp, base + sRva, b, 7) && b[0] == 0x89 && b[1] == 0x0D) {
                 int32_t disp = *reinterpret_cast<int32_t*>(b + 2);
                 int64_t cand = static_cast<int64_t>(sRva) + 6 + static_cast<int64_t>(disp);
-                if (isLikelyModuleDataRva(cand)) fpsLimRva = static_cast<uint32_t>(cand);
+                if (isLikelyModuleDataRva(cand)) s.fpsLimRva = static_cast<uint32_t>(cand);
             }
         }
-        if (!fpsLimRva && gRva) {
+        if (!s.fpsLimRva && gRva) {
             uint8_t b[7]{};
             if (ReadMem(hp, base + gRva, b, 7) && b[0] == 0x8B && b[1] == 0x05) {
                 int32_t disp = *reinterpret_cast<int32_t*>(b + 2);
                 int64_t cand = static_cast<int64_t>(gRva) + 6 + static_cast<int64_t>(disp);
-                if (isLikelyModuleDataRva(cand)) fpsLimRva = static_cast<uint32_t>(cand);
+                if (isLikelyModuleDataRva(cand)) s.fpsLimRva = static_cast<uint32_t>(cand);
             }
         }
     };
-    extractLimitFromGetSet(rGetFps, 0);
+    extractLimitFromGetSet(s.rGetFps, 0);
 
-    uint32_t rSetFps = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rSetFps = ScanAob(txt.data(), txt.size(), txtRva,
         "49 8B 73 28 49 8B E3 41 5E 5F 5D C3 CC CC CC ?? ?? ?? ?? ?? ?? C3|90 CC CC CC CC CC CC CC CC CC 48 89 5C 24 18 48 89 74 24 20 88 54 24 10 57 48", 15);
-    if (!rSetFps) {
-        rSetFps = ScanAob(txt.data(), txt.size(), txtRva,
+    if (!s.rSetFps) {
+        s.rSetFps = ScanAob(txt.data(), txt.size(), txtRva,
             "?? ?? ?? ?? ?? ?? C3|90 CC CC CC CC CC CC CC CC CC 48 89 5C 24 18 88 54 24 10 56 57 41 56 48 81 EC ?? ?? 00 00 48 8B 05", 0);
     }
     auto resolveSetFpsFromGetPair = [&](uint32_t gRva) -> uint32_t {
@@ -180,64 +193,62 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         }
         return found;
     };
-    extractLimitFromGetSet(rGetFps, rSetFps);
-    if (!rSetFps && fpsLimRva) {
-        rSetFps = ResolveSetFpsFromLimitRva(txt.data(), txt.size(), txtRva, base, true, fpsLimRva);
+    extractLimitFromGetSet(s.rGetFps, s.rSetFps);
+    if (!s.rSetFps && s.fpsLimRva) {
+        s.rSetFps = ResolveSetFpsFromLimitRva(txt.data(), txt.size(), txtRva, base, true, s.fpsLimRva);
     }
-    if (!rSetFps && rGetFps) {
-        rSetFps = resolveSetFpsFromGetPair(rGetFps);
+    if (!s.rSetFps && s.rGetFps) {
+        s.rSetFps = resolveSetFpsFromGetPair(s.rGetFps);
     }
 
-    uint32_t rWin10 = 0;
     {
         uint32_t dxCall = ScanAob(txt.data(), txt.size(), txtRva,
             "48 8D 94 24 ?? ?? 00 00 FF 50 18 90 E8 ?? ?? ?? ?? 48 8D 94 24", 12);
-        rWin10 = FollowE8Call(txt, txtRva, dxCall);
+        s.rWin10 = FollowE8Call(txt, txtRva, dxCall);
     }
-    if (!rWin10) {
-        rWin10 = ScanAob(txt.data(), txt.size(), txtRva,
+    if (!s.rWin10) {
+        s.rWin10 = ScanAob(txt.data(), txt.size(), txtRva,
             "83 3C 90 01 0F 94 C3 80 7C 24 38 00 74 0A 48 8B 4C 24 30 E8 ?? ?? ?? ?? 0F B6 C3 48 83 C4 40 5B C3 CC CC CC CC CC CC CC CC CC CC CC CC CC CC", 47);
     }
 
-    uint32_t rUpdSnap = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rUpdSnap = ScanAob(txt.data(), txt.size(), txtRva,
         "0F 10 25 ?? ?? ?? ?? F3 0F 10 1D ?? ?? ?? ?? F3 0F 5F 05 ?? ?? ?? ?? F3 0F 5D D0 7A 02 74 ?? 83 BF", 11);
-    uint32_t rUpdRotSnap = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rUpdRotSnap = ScanAob(txt.data(), txt.size(), txtRva,
         "8B BC 24 ?? 00 00 00 48 8B 9C 24 ?? 00 00 00 F3 0F 10 25 ?? ?? ?? ?? F3 0F 10 2D ?? ?? ?? ?? 7A 06 0F 84 ?? ?? 00 00 83 BE", 27);
-    uint32_t rUpdRoundf = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rUpdRoundf = ScanAob(txt.data(), txt.size(), txtRva,
         "F3 44 0F 10 54 24 30 41 0F 28 C4 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 41 0F 2E FA ?? ?? ?? ?? ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? F3 0F 59 87", 11);
-    if (!rUpdRoundf) {
-        rUpdRoundf = ScanAob(txt.data(), txt.size(), txtRva,
+    if (!s.rUpdRoundf) {
+        s.rUpdRoundf = ScanAob(txt.data(), txt.size(), txtRva,
             "F3 44 0F 10 54 24 ?? 41 0F 28 C4 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 41 0F 2E FA ?? ?? ?? ?? ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? F3 0F 59 87", 11);
     }
-    uint32_t rRotBr = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rRotBr = ScanAob(txt.data(), txt.size(), txtRva,
         "48 89 84 24 A0 00 00 00 75|74 1D 80 BB ?? ?? 00 00 00 74 14 F3 0F 10 B4 24 A4 00 00 00", 8);
-    if (!rRotBr) {
-        rRotBr = ScanAob(txt.data(), txt.size(), txtRva,
+    if (!s.rRotBr) {
+        s.rRotBr = ScanAob(txt.data(), txt.size(), txtRva,
             "48 89 84 24 ?? 00 00 00 75|74 ?? 80 BB ?? ?? 00 00 00 74 ?? F3 0F 10 B4 24 ?? 00 00 00", 8);
     }
-    uint32_t rRotAcc = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rRotAcc = ScanAob(txt.data(), txt.size(), txtRva,
         "F3 44 0F 5E 8B ?? ?? 00 00 F3 44 0F 58|10 05 ?? ?? ?? ?? 45 0F 28 D0", 9);
 
-    uint32_t rSilVisDup = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rSilVisDup = ScanAob(txt.data(), txt.size(), txtRva,
         "48 8B 4B 20 48 83 79 58 00 74 48 80 3E 00 74 0B 40 0F B6 D5 E8 ?? ?? ?? ?? EB 1D|38 C6 44 24 44 00 C6 44 24 4C 00 48 8D 54 24 30 E8", 26);
-    if (!rSilVisDup) {
-        rSilVisDup = ScanAob(txt.data(), txt.size(), txtRva,
+    if (!s.rSilVisDup) {
+        s.rSilVisDup = ScanAob(txt.data(), txt.size(), txtRva,
             "48 8B 4B 20 48 83 79 58 00 74 ?? 80 3E 00 74 ?? 40 0F B6 D5 E8 ?? ?? ?? ?? EB 1D|38 C6 44 24 ?? 00 C6 44 24 ?? 00 48 8D 54 24 ?? E8", 26);
     }
-    uint32_t rSilAddDedup = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rSilAddDedup = ScanAob(txt.data(), txt.size(), txtRva,
         "48 8B 30 48 83 C6 18 4C 8B C6 E8 ?? ?? ?? ?? 40 0F B6 D7 48 8B CE E8 ?? ?? ?? ?? 48|40 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 75|5E 6E|38 ?? ?? ?? ?? ?? ?? ?? 00|75 00|74 48 8B 4B 20 40 0F B6 D7 E8 ?? ?? ?? ?? 48 8B 4B 10 80 79 19 00", 27);
-    uint32_t rSilKeepCacheHeal = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rSilKeepCacheHeal = ScanAob(txt.data(), txt.size(), txtRva,
         "48 3B 5E 50 74 04 48 89 5E 50 80 7E 40 00 75|EB 11 48 8D 4E 60 48 8D 94 24 ?? ?? 00 00 E8 ?? ?? ?? ?? 48 8B 9C 24 ?? ?? 00 00", 14);
-    uint32_t rPrecacheCamo1 = ScanAob(txt.data(), txt.size(), txtRva,
+    s.rPrecacheCamo1 = ScanAob(txt.data(), txt.size(), txtRva,
         "B2 01 49 8B CD E8 ?? ?? ?? ?? 49 8B CD E8|90 ?? ?? ?? ?? 49 8B D7 49 8B CD E8 ?? ?? ?? ?? 49 8B CD E8|90", 13);
-    uint32_t rPrecacheCamo2 = rPrecacheCamo1 ? (rPrecacheCamo1 + 19u) : 0u;
+    s.rPrecacheCamo2 = s.rPrecacheCamo1 ? (s.rPrecacheCamo1 + 19u) : 0u;
 
     // 2. Tier 3 RSA 2048 signed remote hotfix manifest (ONLY invoked when 1+ required slot missed locally)
-    bool skipWin10 = (sess && sess->skipWin10Patch);
     auto hasAnyMissing = [&]() -> bool {
-        return !rSwitchT || !rLoopB || !rGetFps || !rSetFps || (!rWin10 && !skipWin10) ||
-               !rUpdSnap || !rUpdRotSnap || !rUpdRoundf || !rRotBr || !rRotAcc ||
-               !rSilVisDup || !rSilAddDedup || !rPrecacheCamo1 || !rPrecacheCamo2;
+        return !s.rSwitchT || !s.rLoopB || !s.rGetFps || !s.rSetFps || (!s.rWin10 && !skipWin10) ||
+               !s.rUpdSnap || !s.rUpdRotSnap || !s.rUpdRoundf || !s.rRotBr || !s.rRotAcc ||
+               !s.rSilVisDup || !s.rSilAddDedup || !s.rPrecacheCamo1 || !s.rPrecacheCamo2;
     };
 
     if (manifestProvider && hasAnyMissing()) {
@@ -255,40 +266,97 @@ bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
                     report.usedRemoteHotfix = true;
                 }
             };
-            trySlot(rSwitchT, "SwitchT");
-            trySlot(rLoopB, "LoopB");
-            trySlot(rGetFps, "GetFps");
-            trySlot(rSetFps, "SetFps");
-            trySlot(rWin10, "Win10");
-            trySlot(rUpdSnap, "UpdSnap1");
-            trySlot(rUpdRotSnap, "UpdRotSnap");
-            trySlot(rUpdRoundf, "UpdRoundf");
-            trySlot(rRotBr, "RotBr");
-            trySlot(rRotAcc, "RotAcc");
-            trySlot(rSilVisDup, "SilVisDup");
-            trySlot(rSilAddDedup, "SilAddDedup");
-            trySlot(rPrecacheCamo1, "PrecacheCamo1");
-            if (!rPrecacheCamo2 && rPrecacheCamo1) {
+            trySlot(s.rSwitchT, "SwitchT");
+            trySlot(s.rLoopB, "LoopB");
+            trySlot(s.rGetFps, "GetFps");
+            trySlot(s.rSetFps, "SetFps");
+            trySlot(s.rWin10, "Win10");
+            trySlot(s.rUpdSnap, "UpdSnap1");
+            trySlot(s.rUpdRotSnap, "UpdRotSnap");
+            trySlot(s.rUpdRoundf, "UpdRoundf");
+            trySlot(s.rRotBr, "RotBr");
+            trySlot(s.rRotAcc, "RotAcc");
+            trySlot(s.rSilVisDup, "SilVisDup");
+            trySlot(s.rSilAddDedup, "SilAddDedup");
+            trySlot(s.rPrecacheCamo1, "PrecacheCamo1");
+            if (!s.rPrecacheCamo2 && s.rPrecacheCamo1) {
                 uint8_t b2 = 0;
-                if (ReadMem(hp, base + rPrecacheCamo1 + 19u, &b2, 1) && (b2 == 0xE8 || b2 == 0x90)) {
-                    rPrecacheCamo2 = rPrecacheCamo1 + 19u;
+                if (ReadMem(hp, base + s.rPrecacheCamo1 + 19u, &b2, 1) && (b2 == 0xE8 || b2 == 0x90)) {
+                    s.rPrecacheCamo2 = s.rPrecacheCamo1 + 19u;
                 }
             }
-            trySlot(rPrecacheCamo2, "PrecacheCamo2");
+            trySlot(s.rPrecacheCamo2, "PrecacheCamo2");
 
             // Re derive dependent FPS slots if remote manifest supplied LoopB or GetFps.
-            if (!rGetFps && rLoopB) {
-                rGetFps = ResolveGetFpsNearLoopB(txt.data(), txt.size(), txtRva, base, true, rLoopB);
+            if (!s.rGetFps && s.rLoopB) {
+                s.rGetFps = ResolveGetFpsNearLoopB(txt.data(), txt.size(), txtRva, base, true, s.rLoopB);
             }
-            extractLimitFromGetSet(rGetFps, rSetFps);
-            if (!rSetFps && fpsLimRva) {
-                rSetFps = ResolveSetFpsFromLimitRva(txt.data(), txt.size(), txtRva, base, true, fpsLimRva);
+            extractLimitFromGetSet(s.rGetFps, s.rSetFps);
+            if (!s.rSetFps && s.fpsLimRva) {
+                s.rSetFps = ResolveSetFpsFromLimitRva(txt.data(), txt.size(), txtRva, base, true, s.fpsLimRva);
             }
-            if (!rSetFps && rGetFps) {
-                rSetFps = resolveSetFpsFromGetPair(rGetFps);
+            if (!s.rSetFps && s.rGetFps) {
+                s.rSetFps = resolveSetFpsFromGetPair(s.rGetFps);
             }
         }
     }
+
+    return s;
+}
+
+} // namespace
+
+bool PreflightCheckCoreSignaturesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt, uint32_t txtRva,
+                                     const Kernel32Iat& iat, bool skipWin10, PatchReport& report,
+                                     const AuthProof& proof, SigManifestProvider manifestProvider) {
+    report = PatchReport{};
+    if (!proof.isValid()) return false;
+    const uint32_t caveMagic = proof.deriveCaveMagic();
+    if (caveMagic == 0) return false;
+
+    PatchSitesX64 s = ResolvePatchSitesX64(hp, base, txt, txtRva, iat, caveMagic, skipWin10, report, manifestProvider);
+    bool loopHookable = false;
+    if (s.rLoopB && iat.pQpcRva && iat.pSleepRva) {
+        uint8_t curCall[6]{};
+        if (ReadMem(hp, base + s.rLoopB, curCall, 6)) {
+            if ((curCall[0] == 0xFF && curCall[1] == 0x15) || curCall[0] == 0xE8) {
+                loopHookable = true;
+            }
+        }
+    }
+    report.fpsCoreOk = (s.rSwitchT != 0) && (s.rGetFps != 0) && (s.rSetFps != 0) && (s.rWin10 != 0 || skipWin10);
+    report.pacerOk = loopHookable;
+    return report.fpsCoreOk && report.pacerOk;
+}
+
+bool ApplyPatchesX64(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt, uint32_t txtRva,
+                     const Kernel32Iat& iat, uint32_t targetFps, PatchReport& report,
+                     const AuthProof& proof, ModSessionState* sess,
+                     const RdataSlice* rdata, SigManifestProvider manifestProvider) {
+    report = PatchReport{};
+    if (!proof.isValid()) return false;
+    const uint32_t caveMagic = proof.deriveCaveMagic();
+    if (caveMagic == 0) return false;
+
+    bool skipWin10 = (sess && sess->skipWin10Patch);
+    PatchSitesX64 s = ResolvePatchSitesX64(hp, base, txt, txtRva, iat, caveMagic, skipWin10, report, manifestProvider);
+    uint32_t rSwitchT = s.rSwitchT;
+    uint32_t rLoopB = s.rLoopB;
+    uint32_t rPresentBuf = s.rPresentBuf;
+    uint32_t rGetFps = s.rGetFps;
+    uint32_t fpsLimRva = s.fpsLimRva;
+    uint32_t rSetFps = s.rSetFps;
+    uint32_t rWin10 = s.rWin10;
+    uint32_t rUpdSnap = s.rUpdSnap;
+    uint32_t rUpdRotSnap = s.rUpdRotSnap;
+    uint32_t rUpdRoundf = s.rUpdRoundf;
+    uint32_t rRotBr = s.rRotBr;
+    uint32_t rRotAcc = s.rRotAcc;
+    uint32_t rSilVisDup = s.rSilVisDup;
+    uint32_t rSilAddDedup = s.rSilAddDedup;
+    uint32_t rSilKeepCacheHeal = s.rSilKeepCacheHeal;
+    uint32_t rPrecacheCamo1 = s.rPrecacheCamo1;
+    uint32_t rPrecacheCamo2 = s.rPrecacheCamo2;
 
     // 3. Apply Core FPS Unlock & Win10 patches atomically (IP-safe freeze across ALL multi-byte sites)
     DWORD targetPid = sess ? sess->pid : GetProcessId(hp);

@@ -270,7 +270,7 @@ bool IsGenericSmbiosToken(const std::string& raw) {
 }
 
 bool SpoofReport::hasTrialBlockFlag() const {
-    return regVsSmbiosMismatch;
+    return regVsSmbiosMismatch || smbiosReadFailed;
 }
 
 bool SpoofReport::hasPurchaseWarning() const {

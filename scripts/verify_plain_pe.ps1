@@ -3,7 +3,7 @@ param(
     [string]$ExePath,
     [string]$ZipPath = "",
     [string]$ExpectedApiHost = "cr1m.net",
-    [string]$ExpectedVersion = "2.6.1.0",
+    [string]$ExpectedVersion = "2.6.2.0",
     [switch]$AllowMsvcCrt
 )
 

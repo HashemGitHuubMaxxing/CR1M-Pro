@@ -45,6 +45,14 @@ CR1M Pro Mod modifies `wotblitz.exe` in memory at runtime to fix frame pacing, c
 
 ## Update Log
 
+### v2.6.2 (2026 12 24)
+* **Read Only Core Signature Preflight & Zero Patch Trial Gate (`include/cr1m/patcher.hpp`, `src/engine/patcher_x64.cpp`, `src/engine/patcher_x86.cpp`, `src/main.cpp`):**
+  * Separated read only AOB resolution (`ResolvePatchSitesX64` / `ResolvePatchSitesX86`) from target memory patching so Free Test Drive verifies core FPS and Frame Pacer signatures read only and acquires a confirmed server trial lease (`BeginServerTrialSession`) BEFORE writing a single byte to `wotblitz.exe` or Windows Registry.
+  * If a game update breaks core signatures or the server declines a trial lease, `0` bytes are patched, `0` registry tweaks are applied, and `0` trial minutes are consumed.
+* **Hardened Free Test Drive Integrity, Fallback HWID & Automatic `426` OTA Prompts (`src/auth/hwid.cpp`, `include/cr1m/trial.hpp`, `src/auth/trial.cpp`, `src/auth/license.cpp`, `src/auth/trial_watchdog.cpp`):**
+  * Tightened `SpoofReport::hasTrialBlockFlag()` to block Test Drive when firmware SMBIOS reads fail (`regVsSmbiosMismatch || smbiosReadFailed`) while keeping `CR1M_HWID_CORE_V3` and `CR1M_HWID_CORE_V3_MG` hash formulas 100% unchanged for all existing licensed customers.
+  * Reports `fallbackHwid: true` on generic SMBIOS boards for tighter server per IP trial caps, handles `blockedByIpLimit` without overwriting local `trial.state`, adds immediate `U + ENTER` verified OTA self update prompting on HTTP `426 UPDATE_REQUIRED`, and updates console purchase links to canonical `https://cr1m.net/buy`.
+
 ### v2.6.1 (2026-12-16)
 - **GPU-Independent HWID V3 & Zero-Lockout Hybrid Laptop Licensing (`src/auth/hwid.cpp`, `src/auth/license.cpp`, `src/core/util.cpp`):**
   - Decoupled core hardware binding (`CR1M_HWID_CORE_V3`) from DXGI GPU enumeration (`CPU + SMBIOS` anchor with `MachineGuid` fallback only when SMBIOS lacks valid board/UUID tokens), permanently eliminating false `HWID_MISMATCH` lockouts on hybrid iGPU/dGPU laptops and GPU upgrades.

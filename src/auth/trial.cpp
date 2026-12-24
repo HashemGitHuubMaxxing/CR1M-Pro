@@ -61,6 +61,8 @@ bool ParseServerTrialJson(const std::string& resp, ServerTrialStatus& st) {
     uint64_t used = 0, rem = 0, srvUtc = 0;
     bool exp = false;
     bool settled = false;
+    bool ipLimited = false;
+    bool revokedBlock = false;
     std::string sid;
     if (!JsonExtractBoolField(resp, "ok", apiOk) || !apiOk) return false;
     if (!JsonExtractUint64Field(resp, "usedSeconds", used)) return false;
@@ -68,6 +70,8 @@ bool ParseServerTrialJson(const std::string& resp, ServerTrialStatus& st) {
     JsonExtractUint64Field(resp, "serverUtc", srvUtc);
     JsonExtractBoolField(resp, "expired", exp);
     JsonExtractBoolField(resp, "settledUnclean", settled);
+    JsonExtractBoolField(resp, "blockedByIpLimit", ipLimited);
+    JsonExtractBoolField(resp, "blockedByRevokedLicense", revokedBlock);
     JsonExtractStringField(resp, "sessionId", sid);
 
     if (used > TRIAL_BUDGET_SECONDS) used = TRIAL_BUDGET_SECONDS;
@@ -79,6 +83,8 @@ bool ParseServerTrialJson(const std::string& resp, ServerTrialStatus& st) {
     st.serverUtc = srvUtc;
     st.expired = exp || (st.remainingSeconds == 0);
     st.settledUnclean = settled;
+    st.blockedByIpLimit = ipLimited;
+    st.blockedByRevokedLicense = revokedBlock;
     st.sessionId = sid;
     return true;
 }
@@ -93,6 +99,9 @@ ServerTrialStatus QueryServerTrialStartWithMode(const HwidBundle& hb, const char
 
     std::string reqBody = "{\"hwidHash\":\"" + JsonEscape(coreHash) +
                           "\",\"mode\":\"" + JsonEscape(mode) + "\"";
+    if (hb.usedMachineGuidFallback) {
+        reqBody += ",\"fallbackHwid\":true";
+    }
     if (!legacyHashes.empty()) {
         reqBody += ",\"legacyHwidHash\":\"" + JsonEscape(legacyHashes[0]) + "\"";
         reqBody += ",\"legacyHwidHashes\":" + BuildLegacyHashArrayJson(legacyHashes);
@@ -114,6 +123,10 @@ ServerTrialStatus QueryServerTrialStartWithMode(const HwidBundle& hb, const char
     }
     WipeStr(reqBody);
     st.httpCode = got ? httpCode : 0;
+    if (got && httpCode == 426) {
+        st.updateRequired = true;
+        return st;
+    }
     if (!got || httpCode != 200) return st;
     ParseServerTrialJson(resp, st);
     return st;
