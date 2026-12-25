@@ -3,7 +3,7 @@ param(
     [string]$ExePath,
     [string]$ZipPath = "",
     [string]$ExpectedApiHost = "cr1m.net",
-    [string]$ExpectedVersion = "2.6.2.0",
+    [string]$ExpectedVersion = "2.7.0.0",
     [switch]$AllowMsvcCrt
 )
 
@@ -18,8 +18,8 @@ Write-Output ("Icon            : " + $ic.Width + "x" + $ic.Height)
 $ic.Dispose()
 
 $vi = (Get-Item -LiteralPath $ExePath).VersionInfo
-Write-Output ("VersionInfo     : Company='{0}' Product='{1}' FileVer='{2}' Orig='{3}' Copyright='{4}'" -f `
-    $vi.CompanyName, $vi.ProductName, $vi.FileVersion, $vi.OriginalFilename, $vi.LegalCopyright)
+Write-Output ("VersionInfo     : Company='{0}' Product='{1}' FileVer='{2}' ProdVer='{3}' Orig='{4}' Copyright='{5}'" -f `
+    $vi.CompanyName, $vi.ProductName, $vi.FileVersion, $vi.ProductVersion, $vi.OriginalFilename, $vi.LegalCopyright)
 
 $failures = New-Object System.Collections.Generic.List[string]
 if ($vi.CompanyName -ne "CR1M")               { $failures.Add("CompanyName mismatch: '$($vi.CompanyName)'") }
@@ -27,40 +27,74 @@ if ($vi.ProductName -ne "CR1M Pro Mod")       { $failures.Add("ProductName misma
 if ($vi.OriginalFilename -ne "CR1M Pro.exe")  { $failures.Add("OriginalFilename mismatch: '$($vi.OriginalFilename)'") }
 if ([string]::IsNullOrWhiteSpace($vi.LegalCopyright)) { $failures.Add("LegalCopyright is empty") }
 if ($vi.FileVersion -ne $ExpectedVersion)     { $failures.Add("FileVersion mismatch: expected '$ExpectedVersion', got '$($vi.FileVersion)'") }
+if ($vi.ProductVersion -ne $ExpectedVersion)  { $failures.Add("ProductVersion mismatch: expected '$ExpectedVersion', got '$($vi.ProductVersion)'") }
 
 $b = [System.IO.File]::ReadAllBytes($ExePath)
 $peOff = [BitConverter]::ToInt32($b, 0x3C)
 $magic = [BitConverter]::ToUInt16($b, $peOff + 24)
 if ($magic -ne 0x020B) { throw ("Expected x64 PE32+ (0x020B), got 0x" + $magic.ToString("X4")) }
 
-$numSec  = [BitConverter]::ToUInt16($b, $peOff + 6)
-$optSz   = [BitConverter]::ToUInt16($b, $peOff + 20)
-$secOff  = $peOff + 24 + $optSz
-$csum    = [BitConverter]::ToUInt32($b, $peOff + 24 + 64)
-$dllChar = [BitConverter]::ToUInt16($b, $peOff + 24 + 70)
+$numSec    = [BitConverter]::ToUInt16($b, $peOff + 6)
+$optSz     = [BitConverter]::ToUInt16($b, $peOff + 20)
+$secOff    = $peOff + 24 + $optSz
+$csum      = [BitConverter]::ToUInt32($b, $peOff + 24 + 64)
+$subsystem = [BitConverter]::ToUInt16($b, $peOff + 24 + 68)
+$dllChar   = [BitConverter]::ToUInt16($b, $peOff + 24 + 70)
 
-# Verify PE CheckSum against Windows imagehlp!CheckSumMappedFile
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
-public static class PeCheckSumNative {
+public static class PeAuditNative {
     [DllImport("imagehlp.dll", SetLastError = true)]
     public static extern IntPtr CheckSumMappedFile(byte[] BaseAddress, uint FileLength, out uint HeaderSum, out uint CheckSum);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool FreeLibrary(IntPtr hModule);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
 }
 "@ -ErrorAction SilentlyContinue
 
 [uint32]$hdrSum = 0
 [uint32]$calcSum = 0
-[void][PeCheckSumNative]::CheckSumMappedFile($b, [uint32]$b.Length, [ref]$hdrSum, [ref]$calcSum)
-Write-Output ("PE x64          : Size={0} NumSec={1} CheckSum=0x{2:X8} (Expected=0x{3:X8}) DllChar=0x{4:X4}" -f `
-    $b.Length, $numSec, $csum, $calcSum, $dllChar)
+[void][PeAuditNative]::CheckSumMappedFile($b, [uint32]$b.Length, [ref]$hdrSum, [ref]$calcSum)
+Write-Output ("PE x64          : Size={0} NumSec={1} Subsys={2} CheckSum=0x{3:X8} (Expected=0x{4:X8}) DllChar=0x{5:X4}" -f `
+    $b.Length, $numSec, $subsystem, $csum, $calcSum, $dllChar)
 
 if ($csum -eq 0 -or $csum -ne $calcSum) {
     $failures.Add(("Invalid PE CheckSum: header=0x{0:X8}, expected=0x{1:X8}" -f $csum, $calcSum))
 }
+if ($subsystem -ne 2) {
+    $failures.Add("Expected IMAGE_SUBSYSTEM_WINDOWS_GUI (2), got $subsystem")
+}
 if (($dllChar -band 0x0040) -eq 0) { $failures.Add("Missing DYNAMIC_BASE (ASLR) in DllCharacteristics") }
 if (($dllChar -band 0x0020) -eq 0) { $failures.Add("Missing HIGH_ENTROPY_VA in DllCharacteristics") }
 if (($dllChar -band 0x0100) -eq 0) { $failures.Add("Missing NX_COMPAT (DEP) in DllCharacteristics") }
+if (($dllChar -band 0x4000) -eq 0) { $failures.Add("Missing GUARD_CF (Control Flow Guard) in DllCharacteristics") }
+
+# Verify embedded UI resources (5 group icons: 1..5 and 4 RCDATA PNGs: 101..104)
+$hMod = [PeAuditNative]::LoadLibraryExW($ExePath, [IntPtr]::Zero, 0x00000002) # LOAD_LIBRARY_AS_DATAFILE
+if ($hMod -eq [IntPtr]::Zero) {
+    $failures.Add("Failed to load PE as datafile to verify resources")
+} else {
+    try {
+        foreach ($iconId in @(1, 2, 3, 4, 5)) {
+            $r = [PeAuditNative]::FindResourceW($hMod, [IntPtr]$iconId, [IntPtr]14) # RT_GROUP_ICON = 14
+            if ($r -eq [IntPtr]::Zero) { $failures.Add("Missing embedded RT_GROUP_ICON resource ID $iconId") }
+        }
+        foreach ($pngId in @(101, 102, 103, 104)) {
+            $r = [PeAuditNative]::FindResourceW($hMod, [IntPtr]$pngId, [IntPtr]10) # RT_RCDATA = 10
+            if ($r -eq [IntPtr]::Zero) { $failures.Add("Missing embedded RCDATA PNG resource ID $pngId") }
+        }
+        Write-Output "Resources       : Verified 5 ICONs (1..5) + 4 RCDATA PNGs (101..104)"
+    } finally {
+        [void][PeAuditNative]::FreeLibrary($hMod)
+    }
+}
 
 function Get-Entropy([byte[]]$arr, [int]$off, [int]$len) {
     if ($len -le 0) { return 0.0 }
@@ -121,7 +155,7 @@ for ($i = 0; $i -lt $numSec; $i++) {
     }
 }
 
-Write-Output "--- STATIC IAT ANTI-DEBUG CHECK ---"
+Write-Output "--- STATIC IAT & DLL AUDIT ---"
 $impRva = [BitConverter]::ToUInt32($b, $peOff + 24 + 112 + 1 * 8)
 $impOff = RvaToOff $b $secOff $numSec $impRva
 $forbiddenApis = if ($AllowMsvcCrt) {
@@ -129,12 +163,21 @@ $forbiddenApis = if ($AllowMsvcCrt) {
 } else {
     @("IsDebuggerPresent", "CheckRemoteDebuggerPresent", "NtQueryInformationProcess", "OutputDebugString")
 }
+$forbiddenDllSubstrings = @("libstdc++", "libgcc", "libwinpthread", "vcruntime", "msvcp", "libc++", "libunwind")
+$importedDlls = New-Object System.Collections.Generic.List[string]
 while ($impOff -gt 0 -and ($impOff + 20) -le $b.Length) {
     $oft = [BitConverter]::ToUInt32($b, $impOff)
     $nameRva = [BitConverter]::ToUInt32($b, $impOff + 12)
     $ft = [BitConverter]::ToUInt32($b, $impOff + 16)
     if ($nameRva -eq 0) { break }
     $dll = ReadCString $b (RvaToOff $b $secOff $numSec $nameRva)
+    $importedDlls.Add($dll)
+    $dllLower = $dll.ToLowerInvariant()
+    foreach ($badDll in $forbiddenDllSubstrings) {
+        if ($dllLower.Contains($badDll)) {
+            $failures.Add("Non-OS runtime DLL imported (must be 100% standalone): $dll")
+        }
+    }
     $tRva = if ($oft -ne 0) { $oft } else { $ft }
     $tOff = RvaToOff $b $secOff $numSec $tRva
     while ($tOff -ge 0 -and ($tOff + 8) -le $b.Length) {
@@ -151,6 +194,7 @@ while ($impOff -gt 0 -and ($impOff + 20) -le $b.Length) {
     }
     $impOff += 20
 }
+Write-Output ("Imported DLLs   : " + ($importedDlls -join ", "))
 
 Write-Output "--- HYGIENE STRING CHECK ---"
 $ascii = [System.Text.Encoding]::ASCII.GetString($b)
@@ -162,7 +206,9 @@ $forbiddenStrings = @(
     "PhysicalDrive",
     "www.microsoft.com",
     "C:\Users\",
-    "c:\Users\"
+    "c:\Users\",
+    "C:/Users/",
+    "c:/Users/"
 )
 if ($ExpectedApiHost -eq "cr1m.net") {
     $forbiddenStrings += "staging.cr1m.net"
@@ -213,5 +259,5 @@ if ($failures.Count -gt 0) {
     exit 1
 }
 
-Write-Output "[PASS] Plain PE audit passed: clean sections, valid CheckSum, full VersionInfo, zero anti-debug/CLSID/leaks."
+Write-Output "[PASS] Plain PE audit passed: GUI subsystem, GUARD_CF, standalone OS DLLs, valid CheckSum, full VersionInfo & resources, zero anti-debug/CLSID/leaks."
 exit 0

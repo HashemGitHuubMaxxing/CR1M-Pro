@@ -27,6 +27,8 @@
 *.ps1
 !build_release.ps1
 !scripts/verify_plain_pe.ps1
+!scripts/generate_ui_assets.ps1
+!scripts/run_tests.ps1
 *.bat
 *.cmd
 *.sln
@@ -36,6 +38,7 @@ Makefile
 build/
 dist/
 out/
+/target/
 .vs/
 .vscode/
 .superpowers/

@@ -6,7 +6,7 @@ param(
     [int]$BuildChannel = 1,
     [string]$Compiler = "",
     [string]$OutDir = "",
-    [string]$ZipTimestampUtc = "2026-12-24T00:00:00Z",
+    [string]$ZipTimestampUtc = "2026-12-25T00:00:00Z",
     [switch]$SkipVerification
 )
 
@@ -53,6 +53,36 @@ function Resolve-LlvmMingwClang([string]$explicit) {
         if ($found) { return $found.FullName }
     }
     throw "No public LLVM-MinGW clang++ found. Install via: winget install --id MartinStorsjo.LLVM-MinGW.UCRT --exact"
+}
+
+function Import-MsvcDevEnv {
+    if ((Get-Command "cl.exe" -ErrorAction SilentlyContinue) -and
+        (Get-Command "rc.exe" -ErrorAction SilentlyContinue) -and
+        (Get-Command "lib.exe" -ErrorAction SilentlyContinue)) {
+        return
+    }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path -LiteralPath $vswhere)) {
+        throw "MSVC toolchain requested, but vswhere.exe was not found."
+    }
+    $installPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+    if (-not $installPath) {
+        throw "Visual Studio C++ x64 build tools were not found via vswhere.exe."
+    }
+    $vcvars = Join-Path $installPath "VC\Auxiliary\Build\vcvars64.bat"
+    if (-not (Test-Path -LiteralPath $vcvars)) {
+        throw "vcvars64.bat not found at $vcvars"
+    }
+    Write-Host "[BUILD] Importing MSVC x64 developer environment..." -ForegroundColor Cyan
+    $envLines = cmd.exe /d /c "`"$vcvars`" >nul 2>&1 && set"
+    foreach ($line in $envLines) {
+        $eq = $line.IndexOf('=')
+        if ($eq -gt 0) {
+            $k = $line.Substring(0, $eq)
+            $v = $line.Substring($eq + 1)
+            [System.Environment]::SetEnvironmentVariable($k, $v, "Process")
+        }
+    }
 }
 
 function Set-PeCheckSum([string]$exePath) {
@@ -130,85 +160,205 @@ $outExe      = Join-Path $OutDir "CR1M Pro.exe"
 $outZip      = Join-Path $OutDir "CR1M Pro.zip"
 $outSums     = Join-Path $OutDir "SHA256SUMS.txt"
 $objDir      = Join-Path $OutDir "_obj_$Toolchain"
+$cargoTarget = Join-Path $root "target\release_$Toolchain"
 New-Item -ItemType Directory -Force -Path $objDir | Out-Null
 
 $rootForward = $root.Replace('\', '/')
+$cargoHome   = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$rustupHome  = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+$cargoHomeFwd  = $cargoHome.Replace('\', '/')
+$rustupHomeFwd = $rustupHome.Replace('\', '/')
+$remapFlags = @(
+    "--remap-path-prefix=$root=.",
+    "--remap-path-prefix=$rootForward=.",
+    "--remap-path-prefix=$cargoHome=/cargo",
+    "--remap-path-prefix=$cargoHomeFwd=/cargo",
+    "--remap-path-prefix=$rustupHome=/rustup",
+    "--remap-path-prefix=$rustupHomeFwd=/rustup"
+)
 
-if ($Toolchain -eq "llvm-mingw") {
-    $cc = Resolve-LlvmMingwClang $Compiler
-    $ccDir = Split-Path -Parent $cc
-    $windres = Join-Path $ccDir "llvm-windres.exe"
-    if (-not (Test-Path -LiteralPath $windres)) { $windres = Join-Path $ccDir "windres.exe" }
-    if (-not (Test-Path -LiteralPath $windres)) {
-        $wc = Get-Command "llvm-windres", "windres" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($wc) { $windres = $wc.Source }
+$origPath = $env:PATH
+$origRustflags = $env:RUSTFLAGS
+$origEncoded = $env:CARGO_ENCODED_RUSTFLAGS
+
+try {
+    $env:RUSTFLAGS = $null
+    $env:CR1M_CORE_LIB_DIR = $objDir
+    $env:CR1M_TOOLCHAIN = $Toolchain
+    $env:CR1M_API_HOST = $ApiHost
+    $env:CR1M_BUILD_CHANNEL = "$BuildChannel"
+
+    if ($Toolchain -eq "llvm-mingw") {
+        $cc = Resolve-LlvmMingwClang $Compiler
+        $ccDir = Split-Path -Parent $cc
+        $clangC = Join-Path $ccDir "x86_64-w64-mingw32-clang.exe"
+        if (-not (Test-Path -LiteralPath $clangC)) { $clangC = Join-Path $ccDir "clang.exe" }
+        $llvmAr = Join-Path $ccDir "llvm-ar.exe"
+        $windres = Join-Path $ccDir "llvm-windres.exe"
+        if (-not (Test-Path -LiteralPath $windres)) { $windres = Join-Path $ccDir "windres.exe" }
+        if (-not (Test-Path -LiteralPath $llvmAr)) { throw "llvm-ar.exe not found in $ccDir" }
+        if (-not (Test-Path -LiteralPath $windres)) { throw "llvm-windres.exe not found in $ccDir" }
+
+        # Put llvm-mingw/bin first on PATH so windows-link raw-dylib locates llvm-dlltool.exe
+        $env:PATH = "$ccDir;$origPath"
+        $mingwLibDir = Join-Path (Split-Path -Parent $ccDir) "x86_64-w64-mingw32\lib"
+        if (-not (Test-Path -LiteralPath $mingwLibDir)) {
+            throw "Could not locate x86_64-w64-mingw32\lib under $(Split-Path -Parent $ccDir)"
+        }
+        $env:CR1M_MINGW_LIB_DIR = $mingwLibDir
+
+        $ccVer = (& $cc --version | Select-Object -First 1)
+        $rsVer = (& rustc --version)
+        Write-Host "Toolchain : llvm-mingw ($ccVer) + Rust ($rsVer)" -ForegroundColor Green
+        Write-Host "API Host  : https://$ApiHost (Channel=$BuildChannel)" -ForegroundColor Green
+
+        # Stage 1A: Compile Windows resources
+        $resObj = Join-Path $objDir "cr1m_res.o"
+        Invoke-Checked $windres @("--target=pe-x86-64", "-I", $resDir, "-I", (Join-Path $root "include"), $rcPath, "-o", $resObj) "Compile Windows resources (.rc)"
+        $env:CR1M_RES_OBJ = $resObj
+
+        # Stage 1B: Compile deterministic C++20 core objects -> libcr1m_core.a
+        $objFiles = New-Object System.Collections.Generic.List[string]
+        Write-Host "[BUILD] Compiling C++20 core ($($cppFiles.Count) units)..." -ForegroundColor Cyan
+        foreach ($src in $cppFiles) {
+            $rel = $src.Substring($root.Length + 1).Replace('\', '_').Replace('/', '_')
+            $obj = Join-Path $objDir ($rel + ".o")
+            $objFiles.Add($obj)
+            $cArgs = @(
+                "-target", "x86_64-w64-windows-gnu",
+                "-std=c++20", "-O2", "-fno-exceptions", "-fno-rtti", "-mguard=cf",
+                "-Wall", "-Wextra", "-Wno-unused-parameter",
+                "-I", (Join-Path $root "include"),
+                "-DCR1M_API_HOST_RAW=$ApiHost",
+                "-DCR1M_BUILD_CHANNEL=$BuildChannel",
+                "-ffile-prefix-map=$root=.",
+                "-ffile-prefix-map=$rootForward=.",
+                "-fdebug-prefix-map=$root=.",
+                "-fdebug-prefix-map=$rootForward=.",
+                "-c", $src, "-o", $obj
+            )
+            & $cc @cArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "C++ compile failed for $src (exit $LASTEXITCODE)"
+            }
+        }
+        $coreLib = Join-Path $objDir "libcr1m_core.a"
+        if (Test-Path -LiteralPath $coreLib) { Remove-Item -LiteralPath $coreLib -Force }
+        Invoke-Checked $llvmAr (@("rcsD", $coreLib) + $objFiles.ToArray()) "Archive deterministic libcr1m_core.a"
+
+        # Stage 2: Build & link pure Rust Direct2D frontend + C++20 core via gnullvm
+        $encFlags = @(
+            "--cfg=windows_slim_errors",
+            "-C", "linker=$clangC",
+            "-C", "link-arg=-Wl,--no-insert-timestamp",
+            "-C", "link-arg=-Wl,--build-id=none",
+            "-C", "link-arg=-Wl,--dynamicbase",
+            "-C", "link-arg=-Wl,--high-entropy-va",
+            "-C", "link-arg=-Wl,--nxcompat",
+            "-C", "link-arg=-Wl,--tsaware",
+            "-C", "link-arg=-Wl,--guard-cf",
+            "-C", "link-arg=-Wl,--gc-sections",
+            "-C", "link-arg=-Wl,--icf=all"
+        ) + $remapFlags
+        $env:CARGO_ENCODED_RUSTFLAGS = ($encFlags -join [char]0x1F)
+
+        $cargoArgs = @(
+            "build", "--release",
+            "--target", "x86_64-pc-windows-gnullvm",
+            "--features", "engine-ffi",
+            "--bin", "cr1m_pro",
+            "--target-dir", $cargoTarget
+        )
+        if (Test-Path -LiteralPath (Join-Path $root "Cargo.lock")) { $cargoArgs += "--locked" }
+        Push-Location $root
+        try {
+            Invoke-Checked "cargo" $cargoArgs "Build & link Rust UI + C++20 core (x86_64-pc-windows-gnullvm)"
+        } finally {
+            Pop-Location
+        }
+
+        $builtExe = Join-Path $cargoTarget "x86_64-pc-windows-gnullvm\release\cr1m_pro.exe"
+        Copy-Item -LiteralPath $builtExe -Destination $outExe -Force
+        Set-PeCheckSum $outExe
+    } else {
+        Import-MsvcDevEnv
+        $cl  = if ($Compiler) { $Compiler } else { (Get-Command "cl.exe" -ErrorAction Stop).Source }
+        $rc  = (Get-Command "rc.exe" -ErrorAction Stop).Source
+        $lib = (Get-Command "lib.exe" -ErrorAction Stop).Source
+        $rsVer = (& rustc --version)
+        Write-Host "Toolchain : MSVC ($cl) + Rust ($rsVer)" -ForegroundColor Green
+        Write-Host "API Host  : https://$ApiHost (Channel=$BuildChannel)" -ForegroundColor Green
+
+        $resFile = Join-Path $objDir "cr1m.res"
+        Invoke-Checked $rc @("/nologo", "/i", $resDir, "/i", (Join-Path $root "include"), "/fo", $resFile, $rcPath) "Compile Windows resources (.rc)"
+        $env:CR1M_RES_OBJ = $resFile
+
+        $objFiles = New-Object System.Collections.Generic.List[string]
+        Write-Host "[BUILD] Compiling C++20 core with MSVC ($($cppFiles.Count) units)..." -ForegroundColor Cyan
+        foreach ($src in $cppFiles) {
+            $rel = $src.Substring($root.Length + 1).Replace('\', '_').Replace('/', '_')
+            $obj = Join-Path $objDir ($rel + ".obj")
+            $objFiles.Add($obj)
+            $clArgs = @(
+                "/nologo", "/c", "/std:c++20", "/O2", "/MT", "/EHsc", "/W3", "/utf-8",
+                "/guard:cf", "/Brepro", "/experimental:deterministic",
+                "/pathmap:$root=.",
+                "/I", (Join-Path $root "include"),
+                "/DCR1M_API_HOST_RAW=$ApiHost",
+                "/DCR1M_BUILD_CHANNEL=$BuildChannel",
+                "/Fo$obj", $src
+            )
+            & $cl @clArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "MSVC compile failed for $src (exit $LASTEXITCODE)"
+            }
+        }
+        $coreLib = Join-Path $objDir "cr1m_core.lib"
+        if (Test-Path -LiteralPath $coreLib) { Remove-Item -LiteralPath $coreLib -Force }
+        Invoke-Checked $lib (@("/NOLOGO", "/BREPRO", "/OUT:$coreLib") + $objFiles.ToArray()) "Archive deterministic cr1m_core.lib"
+
+        $encFlags = @(
+            "--cfg=windows_slim_errors",
+            "-C", "target-feature=+crt-static",
+            "-C", "control-flow-guard=checks",
+            "-C", "link-arg=/BREPRO",
+            "-C", "link-arg=/RELEASE",
+            "-C", "link-arg=/DEBUG:NONE",
+            "-C", "link-arg=/DYNAMICBASE",
+            "-C", "link-arg=/HIGHENTROPYVA",
+            "-C", "link-arg=/NXCOMPAT",
+            "-C", "link-arg=/CETCOMPAT",
+            "-C", "link-arg=/GUARD:CF",
+            "-C", "link-arg=/OPT:REF",
+            "-C", "link-arg=/OPT:ICF"
+        ) + $remapFlags
+        $env:CARGO_ENCODED_RUSTFLAGS = ($encFlags -join [char]0x1F)
+
+        $cargoArgs = @(
+            "build", "--release",
+            "--target", "x86_64-pc-windows-msvc",
+            "--features", "engine-ffi",
+            "--bin", "cr1m_pro",
+            "--target-dir", $cargoTarget
+        )
+        if (Test-Path -LiteralPath (Join-Path $root "Cargo.lock")) { $cargoArgs += "--locked" }
+        Push-Location $root
+        try {
+            Invoke-Checked "cargo" $cargoArgs "Build & link Rust UI + C++20 core (x86_64-pc-windows-msvc)"
+        } finally {
+            Pop-Location
+        }
+
+        $builtExe = Join-Path $cargoTarget "x86_64-pc-windows-msvc\release\cr1m_pro.exe"
+        Copy-Item -LiteralPath $builtExe -Destination $outExe -Force
+        Set-PeCheckSum $outExe
     }
-    if (-not $windres -or -not (Test-Path -LiteralPath $windres)) {
-        throw "Could not locate llvm-windres or windres alongside $cc."
-    }
-
-    $ccVer = (& $cc --version | Select-Object -First 1)
-    Write-Host "Toolchain : llvm-mingw ($ccVer)" -ForegroundColor Green
-    Write-Host "API Host  : https://$ApiHost (Channel=$BuildChannel)" -ForegroundColor Green
-
-    $resObj = Join-Path $objDir "cr1m_res.o"
-    Invoke-Checked $windres @("--target=pe-x86-64", "-I", $resDir, $rcPath, "-o", $resObj) "Compile Windows resources (.rc)"
-
-    $args = @(
-        "-target", "x86_64-w64-windows-gnu",
-        "-std=c++20", "-O2", "-mguard=cf", "-static", "-s",
-        "-Wall", "-Wextra", "-Wno-unused-parameter",
-        "-I", (Join-Path $root "include"),
-        "-DCR1M_API_HOST_RAW=$ApiHost",
-        "-DCR1M_BUILD_CHANNEL=$BuildChannel",
-        "-ffile-prefix-map=$root=.",
-        "-ffile-prefix-map=$rootForward=.",
-        "-fdebug-prefix-map=$root=.",
-        "-fdebug-prefix-map=$rootForward=.",
-        "-Wl,--no-insert-timestamp",
-        "-Wl,--build-id=none",
-        "-Wl,--dynamicbase",
-        "-Wl,--high-entropy-va",
-        "-Wl,--nxcompat",
-        "-Wl,--tsaware",
-        "-Wl,--guard-cf"
-    ) + $cppFiles + @(
-        $resObj,
-        "-o", $outExe,
-        "-lbcrypt", "-ldxgi", "-lwinhttp", "-lwinmm", "-lshell32", "-lole32", "-lpsapi", "-ladvapi32", "-luser32"
-    )
-    Invoke-Checked $cc $args "Compile CR1M Pro.exe (plain, unencrypted)"
-    Set-PeCheckSum $outExe
-} else {
-    $cl = if ($Compiler) { $Compiler } else { (Get-Command "cl.exe" -ErrorAction Stop).Source }
-    $rc = (Get-Command "rc.exe" -ErrorAction Stop).Source
-    Write-Host "Toolchain : MSVC ($cl)" -ForegroundColor Green
-    Write-Host "API Host  : https://$ApiHost (Channel=$BuildChannel)" -ForegroundColor Green
-
-    $resFile = Join-Path $objDir "cr1m.res"
-    Invoke-Checked $rc @("/nologo", "/i", $resDir, "/fo", $resFile, $rcPath) "Compile Windows resources (.rc)"
-
-    $clArgs = @(
-        "/nologo", "/std:c++20", "/O2", "/MT", "/EHsc", "/W3", "/utf-8",
-        "/guard:cf", "/Brepro", "/experimental:deterministic",
-        "/pathmap:$root=.",
-        "/I", (Join-Path $root "include"),
-        "/DCR1M_API_HOST_RAW=$ApiHost",
-        "/DCR1M_BUILD_CHANNEL=$BuildChannel",
-        "/Fo$($objDir.Replace('\', '/'))/"
-    ) + $cppFiles + @(
-        $resFile,
-        "/Fe:$outExe",
-        "/link", "/NOLOGO", "/RELEASE", "/BREPRO", "/DEBUG:NONE",
-        "/DYNAMICBASE", "/HIGHENTROPYVA", "/NXCOMPAT", "/CETCOMPAT", "/GUARD:CF",
-        "/OPT:REF", "/OPT:ICF", "/SUBSYSTEM:CONSOLE",
-        "bcrypt.lib", "dxgi.lib", "winhttp.lib", "winmm.lib", "shell32.lib",
-        "ole32.lib", "psapi.lib", "advapi32.lib", "user32.lib"
-    )
-    Invoke-Checked $cl $clArgs "Compile CR1M Pro.exe (MSVC plain, unencrypted)"
+} finally {
+    $env:PATH = $origPath
+    $env:RUSTFLAGS = $origRustflags
+    $env:CARGO_ENCODED_RUSTFLAGS = $origEncoded
+    Remove-Item -Recurse -Force $objDir -ErrorAction SilentlyContinue
 }
-
-Remove-Item -Recurse -Force $objDir -ErrorAction SilentlyContinue
 
 $fixedUtc = [DateTimeOffset]::Parse($ZipTimestampUtc, [System.Globalization.CultureInfo]::InvariantCulture)
 New-DeterministicZip -ZipPath $outZip -FixedUtc $fixedUtc -Entries @(

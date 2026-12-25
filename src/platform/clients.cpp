@@ -177,14 +177,52 @@ DWORD FindWotbPid(const std::string& storeFilter, DWORD ignorePid) {
     return pid;
 }
 
+void ScanRunningWotbPids(DWORD& outMs, DWORD& outSteam, DWORD& outWgc, DWORD ignorePid) {
+    outMs = 0;
+    outSteam = 0;
+    outWgc = 0;
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (s == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(s, &pe)) {
+        do {
+            if (pe.th32ProcessID == ignorePid || _wcsicmp(pe.szExeFile, L"wotblitz.exe") != 0) {
+                continue;
+            }
+            HANDLE hq = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            if (!hq) continue;
+            wchar_t wpath[MAX_PATH * 2]{};
+            DWORD len = static_cast<DWORD>(sizeof(wpath) / sizeof(wpath[0]));
+            BOOL ok = QueryFullProcessImageNameW(hq, 0, wpath, &len);
+            BOOL wow64 = FALSE;
+            IsWow64Process(hq, &wow64);
+            CloseHandle(hq);
+            if (!ok) continue;
+
+            std::string p = ToUpperAscii(WideToUtf8(wpath));
+            bool isMs = (p.find("WINDOWSAPPS") != std::string::npos) ||
+                        (p.find("XBOXGAMES") != std::string::npos) ||
+                        (!wow64 && p.find("STEAMAPPS") == std::string::npos);
+            bool isSt = (p.find("STEAMAPPS") != std::string::npos);
+            if (isMs) {
+                if (outMs == 0) outMs = pe.th32ProcessID;
+            } else if (isSt) {
+                if (outSteam == 0) outSteam = pe.th32ProcessID;
+            } else {
+                if (outWgc == 0) outWgc = pe.th32ProcessID;
+            }
+        } while (Process32NextW(s, &pe));
+    }
+    CloseHandle(s);
+}
+
 ClientInventory DiscoverClients() {
     ClientInventory inv;
     inv.hasMs    = IsMsStoreBlitzInstalled();
     inv.steamExe = FindSteamBlitzExe();
     inv.wgcExe   = FindWgcBlitzExe();
-    inv.pidMs    = FindWotbPid("MSSTORE");
-    inv.pidSteam = FindWotbPid("STEAM");
-    inv.pidWgc   = FindWotbPid("WGC");
+    ScanRunningWotbPids(inv.pidMs, inv.pidSteam, inv.pidWgc);
     if (inv.pidMs) inv.hasMs = true;
     return inv;
 }
@@ -207,17 +245,18 @@ bool LaunchSpecificStore(const std::string& store, const ClientInventory& inv,
             bool regOk = EnsureExeGpuPreferences(msExe, allowSwapEffectUpgrade);
             if (outRegOk) *outRegOk = regOk;
         }
-        ShellExecuteW(NULL, L"open", L"explorer.exe",
-                      L"shell:AppsFolder\\7458BE2C.546184C62B2A0_x4tje2y229k00!Game", NULL, SW_SHOWNORMAL);
-        return true;
+        HINSTANCE r = ShellExecuteW(NULL, L"open", L"explorer.exe",
+                                    L"shell:AppsFolder\\7458BE2C.546184C62B2A0_x4tje2y229k00!Game",
+                                    NULL, SW_SHOWNORMAL);
+        return reinterpret_cast<INT_PTR>(r) > 32;
     }
     if (store == "STEAM") {
         std::wstring stExe = !inv.steamExe.empty() ? inv.steamExe : fallbackExe;
         if (stExe.empty()) return false;
         bool regOk = EnsureExeGpuPreferences(stExe, allowSwapEffectUpgrade);
         if (outRegOk) *outRegOk = regOk;
-        ShellExecuteW(NULL, L"open", L"steam://rungameid/444200", NULL, NULL, SW_SHOWNORMAL);
-        return true;
+        HINSTANCE r = ShellExecuteW(NULL, L"open", L"steam://rungameid/444200", NULL, NULL, SW_SHOWNORMAL);
+        return reinterpret_cast<INT_PTR>(r) > 32;
     }
     if (store == "WGC") {
         std::wstring wgExe = !inv.wgcExe.empty() ? inv.wgcExe : fallbackExe;
@@ -225,8 +264,8 @@ bool LaunchSpecificStore(const std::string& store, const ClientInventory& inv,
         bool regOk = EnsureExeGpuPreferences(wgExe, allowSwapEffectUpgrade);
         if (outRegOk) *outRegOk = regOk;
         std::wstring dir = wgExe.substr(0, wgExe.find_last_of(L"\\/"));
-        ShellExecuteW(NULL, L"open", wgExe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
-        return true;
+        HINSTANCE r = ShellExecuteW(NULL, L"open", wgExe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
+        return reinterpret_cast<INT_PTR>(r) > 32;
     }
     return false;
 }

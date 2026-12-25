@@ -1,18 +1,33 @@
-# CR1M Pro Mod v2.6.2 Configuration
+# CR1M Pro Mod v2.7.0 Configuration
 # TargetFPS: AUTO (recommended: adapts to monitor Hz, capped at engine 154 FPS) or 30..154
 TargetFPS=AUTO
 
 # Store: AUTO (detect MS Store / Steam / WGC), MSSTORE, STEAM, or WGC
 Store=AUTO
 
-# AutoEnableVRR: ASK (prompt [Y/O/N] if primary panel supports VRR and VRR / FreeSync / GSync is OFF), YES, or NO
+# AutoEnableVRR: ASK (prompt if panel supports VRR and VRR / FreeSync / GSYNC is OFF), YES (or ON), or NO (or OFF)
 AutoEnableVRR=ASK
 
-# Language: AUTO (follows Windows PC language; first launch asks once EN/RU), EN, or RU
+# Language: AUTO (IP / region auto detect), EN, RU, FR, TR, AR, or PL
 Language=AUTO
 
 # DisplayPipeline: AUTO (recommended: optimal DirectX 11 pipeline per GPU & Windows version), FLIP, or OS_UPGRADE
 DisplayPipeline=AUTO
 
-# PacerMode: AUTO (recommended: hybrid high-precision frame pacer), HYBRID, or SPIN
+# PacerMode: AUTO (recommended: hybrid high precision frame pacer), HYBRID, or SPIN
 PacerMode=AUTO
+
+# Theme: AUTO (follows Windows Dark/Light mode), DARK, or LIGHT
+Theme=AUTO
+
+# TextSize: COMPACT, NORMAL (default), or LARGE
+TextSize=NORMAL
+
+# TrayLeftClick: LAUNCH (1 click preferred client launch from system tray) or OPEN (show companion window)
+TrayLeftClick=LAUNCH
+
+# MinimizeOnClose: YES (keep CR1M Pro sitting in system tray on close) or NO (exit app on close)
+MinimizeOnClose=YES
+
+# ClassicConsole: NO (default modern desktop companion UI) or YES (revert to classic CMD terminal view)
+ClassicConsole=NO

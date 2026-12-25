@@ -12,8 +12,8 @@ If you discover a security vulnerability, memory safety bug, or crash in CR1M Pr
 * **Unofficial Mirrors Are Untrusted:** Any compiled executable shared on GitHub Releases, third party websites, Discord servers, or Telegram channels is unofficial, unauthorized under the [CR1M Source Available License v1.0](LICENSE), and untrusted.
 * **How to Verify Your Download:**
   1. Compute the `SHA-256` hash of `CR1M Pro.exe` using `Get-FileHash "CR1M Pro.exe"` (PowerShell) or `certutil -hashfile "CR1M Pro.exe" SHA256` (Command Prompt).
-  2. Confirm that the hash matches both the official checksum published on **[https://cr1m.net](https://cr1m.net)** and the corresponding public **GitHub Actions** reproducible build log for that release tag (latest: `v2.6.2`).
-* **Built In Update Verification:** Official OTA updates (`U` + `ENTER`) independently verify the RSA 2048 release manifest signature, exact byte length, PE64 header, and Windows CNG `SHA-256` digest before replacing the executable.
+  2. Confirm that the hash matches both the official checksum published on **[https://cr1m.net](https://cr1m.net)** and the corresponding public **GitHub Actions** reproducible build log for that release tag (latest: `v2.7.0`).
+* **Built In Update Verification:** Official OTA updates (desktop Update button or `U` + `ENTER` in Classic CMD mode) independently verify the RSA 2048 release manifest signature, exact byte length, PE64 header, and Windows CNG `SHA-256` digest before replacing the executable.
 
 ## Licensing & Copyright Enforcement
 

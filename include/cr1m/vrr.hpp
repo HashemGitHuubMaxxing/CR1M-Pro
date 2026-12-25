@@ -109,6 +109,7 @@ struct VrrAuditResult {
     bool manualControlPanelNeeded = false;
     bool needsPrompt = false;
     std::string gpuSummary;
+    std::string renderGpuName;
     std::string topologySummary;
 };
 
@@ -129,6 +130,11 @@ int            ComputeSafeTargetFps(const ModConfig& cfg, int monitorHz);
 bool           EnsureExeGpuPreferences(const std::wstring& exePath,
                                        bool allowSwapEffectUpgrade = false,
                                        SwapTokenState* outSwapBefore = nullptr);
+VrrAuditResult AuditVrrHardware(const ModConfig& cfg);
+void           ApplyLaunchTimeVrrPolicies(VrrAuditResult& vr, const ModConfig& cfg);
+bool           ApplyRecommendedVrrFixes(VrrAuditResult& vr);
+bool           OpenGpuAppForVrr(const VrrAuditResult& vr);
+std::string    FormatShortRenderGpuName(const VrrAuditResult& vr);
 VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const AuthProof& proof);
 
 } // namespace cr1m

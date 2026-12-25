@@ -12,8 +12,6 @@
 
 namespace cr1m {
 
-inline constexpr const char* kModVersion = "2.6.2";
-
 struct PatElem {
     int16_t b;
     uint8_t a1;

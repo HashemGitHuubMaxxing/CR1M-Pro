@@ -151,6 +151,304 @@ void DisarmTrialCloseRevert() {
     if (gCtrlCsInit) LeaveCriticalSection(&gCtrlCs);
 }
 
+void EmergencyRevertActiveTrialOnExit() {
+    InitWatchdogCtrlLock();
+    EnterCriticalSection(&gCtrlCs);
+    if (gWatchActive && gWatchSess && gWatchAuth) {
+        uint64_t tickElapsed = (GetTickCount64() - gWatchStartMs) / 1000ULL;
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
+        uint64_t qpcElapsed = (gWatchQpcFreq > 0 && nowQpc.QuadPart >= gWatchStartQpc.QuadPart)
+            ? (static_cast<uint64_t>(nowQpc.QuadPart - gWatchStartQpc.QuadPart) / gWatchQpcFreq)
+            : 0ULL;
+        uint64_t curWall = GetUnixUtcSeconds();
+        uint64_t wallElapsed = (gWatchStartWall > 0 && curWall >= gWatchStartWall) ? (curWall - gWatchStartWall) : 0ULL;
+        uint64_t elapsed = std::max<uint64_t>(std::max<uint64_t>(tickElapsed, qpcElapsed), wallElapsed);
+        uint64_t floorUsed = gWatchServerFloorUsed.load(std::memory_order_relaxed);
+        uint64_t finalUsed = std::min<uint64_t>(TRIAL_BUDGET_SECONDS,
+                                                std::max<uint64_t>(gWatchAuth->trialUsedSec + elapsed, floorUsed));
+
+        SaveLocalTrialUsedSeconds(gWatchAuth->trialKeyId, finalUsed);
+        if (gWatchProof) gWatchProof->revoke();
+        RevertModEffects(*gWatchSess, true);
+
+        bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+        if (lockedHttp) {
+            SyncServerTrialUsageEx(gWatchAuth->hb, gWatchAuth->trialSessionId, finalUsed,
+                                   true, &gWatchHttp, 600, 700);
+            gWatchHttp.close();
+            LeaveCriticalSection(&gHttpCs);
+        } else {
+            SyncServerTrialUsageEx(gWatchAuth->hb, gWatchAuth->trialSessionId, finalUsed,
+                                   true, nullptr, 600, 700);
+        }
+
+        gWatchActive = false;
+        gPendingRevertOnClose = false;
+        gWatchSess = nullptr;
+        gWatchAuth = nullptr;
+        gWatchProof = nullptr;
+    } else if (gPendingRevertOnClose && gWatchSess) {
+        if (gWatchProof) gWatchProof->revoke();
+        RevertModEffects(*gWatchSess, true);
+        if (gWatchAuth && !gWatchAuth->trialSessionId.empty()) {
+            bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+            if (lockedHttp) {
+                SyncServerTrialUsageEx(gWatchAuth->hb, gWatchAuth->trialSessionId, gWatchAuth->trialUsedSec,
+                                       true, &gWatchHttp, 600, 700);
+                gWatchHttp.close();
+                LeaveCriticalSection(&gHttpCs);
+            } else {
+                SyncServerTrialUsageEx(gWatchAuth->hb, gWatchAuth->trialSessionId, gWatchAuth->trialUsedSec,
+                                       true, nullptr, 600, 700);
+            }
+        }
+        gPendingRevertOnClose = false;
+        gWatchSess = nullptr;
+        gWatchAuth = nullptr;
+        gWatchProof = nullptr;
+    }
+    LeaveCriticalSection(&gCtrlCs);
+    ReleaseHighResTimerPeriod();
+}
+
+void TrialWatchdogController::start(AuthSession* auth, ModSessionState* sess, AuthProof* proof, uint32_t targetFps) {
+    InitWatchdogCtrlLock();
+    stopAndRevert(true, false);
+    if (!auth || !sess || !proof) return;
+
+    LARGE_INTEGER leaseQf{};
+    QueryPerformanceFrequency(&leaseQf);
+    qpcFreq_ = (leaseQf.QuadPart > 0) ? static_cast<uint64_t>(leaseQf.QuadPart) : 1ULL;
+    QueryPerformanceCounter(&startQpc_);
+    startWall_ = GetUnixUtcSeconds();
+    startMs_ = GetTickCount64();
+    lastServerOkMs_ = startMs_;
+    serverFloorUsed_ = auth->trialUsedSec;
+    lastLocalSaveElapsed_ = 0;
+    nextServerSyncElapsed_ = 15ULL;
+    lastLeaseElapsed_ = 0;
+    lastUsedSec_ = auth->trialUsedSec;
+    lastRemSec_ = (auth->trialUsedSec >= TRIAL_BUDGET_SECONDS) ? 0ULL : (TRIAL_BUDGET_SECONDS - auth->trialUsedSec);
+    auth_ = auth;
+    sess_ = sess;
+    proof_ = proof;
+    targetFps_ = targetFps;
+    active_ = true;
+
+    EnterCriticalSection(&gCtrlCs);
+    gWatchSess = sess_;
+    gWatchAuth = auth_;
+    gWatchProof = proof_;
+    gWatchStartMs = startMs_;
+    gWatchStartQpc = startQpc_;
+    gWatchQpcFreq = qpcFreq_;
+    gWatchStartWall = startWall_;
+    gWatchServerFloorUsed.store(serverFloorUsed_, std::memory_order_relaxed);
+    gBgSyncHasResult.store(false, std::memory_order_relaxed);
+    gWatchActive = true;
+    gPendingRevertOnClose = false;
+    LeaveCriticalSection(&gCtrlCs);
+}
+
+void TrialWatchdogController::renewLeaseNow() {
+    if (!active_ || !sess_ || !sess_->hProc || !sess_->caveBase) return;
+    if (WaitForSingleObject(sess_->hProc, 0) != WAIT_TIMEOUT) return;
+    uint64_t rem = lastRemSec_;
+    LARGE_INTEGER leaseQn{};
+    QueryPerformanceCounter(&leaseQn);
+    uint64_t leaseSec = std::min<uint64_t>(12ULL, rem + 1ULL);
+    uint64_t leaseQpc = static_cast<uint64_t>(leaseQn.QuadPart) + leaseSec * qpcFreq_;
+    SIZE_T bw = 0;
+    WriteProcessMemory(sess_->hProc, reinterpret_cast<LPVOID>(sess_->caveBase + 0x50), &leaseQpc, 8, &bw);
+}
+
+TrialTickResult TrialWatchdogController::tick() {
+    TrialTickResult res{};
+    if (!active_ || !auth_ || !sess_) {
+        res.remainingSec = lastRemSec_;
+        res.usedSec = lastUsedSec_;
+        return res;
+    }
+    if (!sess_->hProc || WaitForSingleObject(sess_->hProc, 0) != WAIT_TIMEOUT) {
+        res.gameExited = true;
+        res.remainingSec = lastRemSec_;
+        res.usedSec = lastUsedSec_;
+        return res;
+    }
+
+    uint64_t nowMs = GetTickCount64();
+    uint64_t tickElapsed = (nowMs >= startMs_) ? ((nowMs - startMs_) / 1000ULL) : 0ULL;
+    LARGE_INTEGER nowQpc{};
+    QueryPerformanceCounter(&nowQpc);
+    uint64_t qpcElapsed = (nowQpc.QuadPart >= startQpc_.QuadPart)
+        ? (static_cast<uint64_t>(nowQpc.QuadPart - startQpc_.QuadPart) / qpcFreq_)
+        : 0ULL;
+    uint64_t curWall = GetUnixUtcSeconds();
+    uint64_t wallElapsed = (curWall >= startWall_) ? (curWall - startWall_) : 0ULL;
+    uint64_t elapsed = std::max<uint64_t>(std::max<uint64_t>(tickElapsed, qpcElapsed), wallElapsed);
+
+    if (gBgSyncHasResult.exchange(false, std::memory_order_acquire)) {
+        if (gBgSyncOk.load(std::memory_order_relaxed)) {
+            lastServerOkMs_ = nowMs;
+            uint64_t srvUsed = gBgSyncUsed.load(std::memory_order_relaxed);
+            if (srvUsed > serverFloorUsed_) {
+                serverFloorUsed_ = srvUsed;
+                gWatchServerFloorUsed.store(serverFloorUsed_, std::memory_order_relaxed);
+            }
+            if (gBgSyncExpired.load(std::memory_order_relaxed) || serverFloorUsed_ >= TRIAL_BUDGET_SECONDS) {
+                lastUsedSec_ = TRIAL_BUDGET_SECONDS;
+                lastRemSec_ = 0;
+                res.expired = true;
+                res.usedSec = lastUsedSec_;
+                res.remainingSec = 0;
+                return res;
+            }
+        } else {
+            nextServerSyncElapsed_ = std::min<uint64_t>(nextServerSyncElapsed_, elapsed + 30ULL);
+        }
+    }
+
+    if (nowMs >= lastServerOkMs_ && (nowMs - lastServerOkMs_) >= 180000ULL) {
+        res.offlinePaused = true;
+        res.usedSec = lastUsedSec_;
+        res.remainingSec = lastRemSec_;
+        return res;
+    }
+
+    uint64_t usedNow = std::max<uint64_t>(auth_->trialUsedSec + elapsed, serverFloorUsed_);
+    if (usedNow >= TRIAL_BUDGET_SECONDS) {
+        lastUsedSec_ = TRIAL_BUDGET_SECONDS;
+        lastRemSec_ = 0;
+        res.expired = true;
+        res.usedSec = lastUsedSec_;
+        res.remainingSec = 0;
+        return res;
+    }
+
+    lastUsedSec_ = usedNow;
+    lastRemSec_ = TRIAL_BUDGET_SECONDS - usedNow;
+    auth_->trialRemainingSec = lastRemSec_;
+
+    if (sess_->caveBase && (elapsed >= lastLeaseElapsed_ + 1ULL || lastRemSec_ <= 12ULL)) {
+        lastLeaseElapsed_ = elapsed;
+        renewLeaseNow();
+    }
+
+    if (elapsed >= lastLocalSaveElapsed_ + 5ULL) {
+        lastLocalSaveElapsed_ = elapsed;
+        SaveLocalTrialUsedSeconds(auth_->trialKeyId, usedNow);
+    }
+    if (elapsed >= nextServerSyncElapsed_) {
+        nextServerSyncElapsed_ = elapsed + 45ULL;
+        TriggerAsyncTrialSync(auth_->hb, auth_->trialSessionId, usedNow);
+    }
+
+    res.usedSec = lastUsedSec_;
+    res.remainingSec = lastRemSec_;
+    return res;
+}
+
+bool TrialWatchdogController::upgradeLiveAfterActivation(const std::string& activeKey, AuthProof newProof) {
+    if (!active_ || !auth_ || !sess_ || !proof_) return false;
+
+    EnterCriticalSection(&gCtrlCs);
+    gWatchActive = false;
+    gPendingRevertOnClose = false;
+    gWatchSess = nullptr;
+    gWatchAuth = nullptr;
+    gWatchProof = nullptr;
+    LeaveCriticalSection(&gCtrlCs);
+
+    UnlockCaveToUnlimitedLive(*sess_, targetFps_, qpcFreq_);
+    SaveLocalTrialUsedSeconds(auth_->trialKeyId, lastUsedSec_);
+    if (!auth_->trialSessionId.empty()) {
+        bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+        if (lockedHttp) {
+            SyncServerTrialUsageEx(auth_->hb, auth_->trialSessionId, lastUsedSec_,
+                                   true, &gWatchHttp, 1000, 1200);
+            gWatchHttp.close();
+            LeaveCriticalSection(&gHttpCs);
+        } else {
+            SyncServerTrialUsageEx(auth_->hb, auth_->trialSessionId, lastUsedSec_,
+                                   true, nullptr, 1000, 1200);
+        }
+        auth_->trialSessionId.clear();
+    }
+
+    *proof_ = std::move(newProof);
+    auth_->trialActive = false;
+    auth_->licensed = true;
+    auth_->licenseKey = activeKey;
+    sess_->isTrialSession = false;
+    active_ = false;
+    auth_ = nullptr;
+    sess_ = nullptr;
+    proof_ = nullptr;
+    return true;
+}
+
+void TrialWatchdogController::stopAndRevert(bool fastShutdown, bool forceExpiredBudget) {
+    if (!active_) return;
+    InitWatchdogCtrlLock();
+    EnterCriticalSection(&gCtrlCs);
+    if (!active_) {
+        LeaveCriticalSection(&gCtrlCs);
+        return;
+    }
+
+    uint64_t finalTickElapsed = (GetTickCount64() >= startMs_) ? ((GetTickCount64() - startMs_) / 1000ULL) : 0ULL;
+    LARGE_INTEGER finalQpc{};
+    QueryPerformanceCounter(&finalQpc);
+    uint64_t finalQpcElapsed = (finalQpc.QuadPart >= startQpc_.QuadPart)
+        ? (static_cast<uint64_t>(finalQpc.QuadPart - startQpc_.QuadPart) / qpcFreq_)
+        : 0ULL;
+    uint64_t finalWallNow = GetUnixUtcSeconds();
+    uint64_t finalWallElapsed = (finalWallNow >= startWall_) ? (finalWallNow - startWall_) : 0ULL;
+    uint64_t finalElapsed = std::max<uint64_t>(std::max<uint64_t>(finalTickElapsed, finalQpcElapsed), finalWallElapsed);
+    uint64_t finalUsed = forceExpiredBudget
+        ? TRIAL_BUDGET_SECONDS
+        : std::min<uint64_t>(TRIAL_BUDGET_SECONDS, std::max<uint64_t>(auth_->trialUsedSec + finalElapsed, serverFloorUsed_));
+
+    lastUsedSec_ = finalUsed;
+    lastRemSec_ = (finalUsed >= TRIAL_BUDGET_SECONDS) ? 0ULL : (TRIAL_BUDGET_SECONDS - finalUsed);
+
+    if (proof_) proof_->revoke();
+    gWatchActive = false;
+    gPendingRevertOnClose = false;
+    if (sess_) RevertModEffects(*sess_, fastShutdown);
+    gWatchSess = nullptr;
+    gWatchAuth = nullptr;
+    gWatchProof = nullptr;
+
+    if (auth_) {
+        auth_->trialUsedSec = finalUsed;
+        auth_->trialRemainingSec = lastRemSec_;
+        SaveLocalTrialUsedSeconds(auth_->trialKeyId, finalUsed);
+        if (!auth_->trialSessionId.empty()) {
+            DWORD connMs = fastShutdown ? 600u : 1500u;
+            DWORD rwMs = fastShutdown ? 700u : 2000u;
+            bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+            if (lockedHttp) {
+                SyncServerTrialUsageEx(auth_->hb, auth_->trialSessionId, finalUsed,
+                                       true, &gWatchHttp, connMs, rwMs);
+                gWatchHttp.close();
+                LeaveCriticalSection(&gHttpCs);
+            } else {
+                SyncServerTrialUsageEx(auth_->hb, auth_->trialSessionId, finalUsed,
+                                       true, nullptr, connMs, rwMs);
+            }
+            auth_->trialSessionId.clear();
+        }
+    }
+
+    active_ = false;
+    auth_ = nullptr;
+    sess_ = nullptr;
+    proof_ = nullptr;
+    LeaveCriticalSection(&gCtrlCs);
+}
+
 BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
     if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT ||
         ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_SHUTDOWN_EVENT) {

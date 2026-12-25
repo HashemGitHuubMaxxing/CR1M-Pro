@@ -290,6 +290,7 @@ void DetectDeviceTopology(VrrAuditResult& vr) {
                 DXGI_ADAPTER_DESC1 hd{};
                 if (SUCCEEDED(hpAd->GetDesc1(&hd)) && hd.VendorId != 0x1414 && !(hd.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
                     vr.renderVendorId = hd.VendorId;
+                    vr.renderGpuName = WideToUtf8(hd.Description);
                     hpAd->Release();
                     break;
                 }
@@ -331,10 +332,12 @@ void DetectDeviceTopology(VrrAuditResult& vr) {
                 if (!isIgpu && (bestDgpuVendor == 0 || vramMb > bestDgpuVram)) {
                     bestDgpuVendor = d.VendorId;
                     bestDgpuVram = vramMb;
+                    if (vr.renderGpuName.empty()) vr.renderGpuName = name;
                 }
                 if (bestAnyVendor == 0 || vramMb > bestAnyVram) {
                     bestAnyVendor = d.VendorId;
                     bestAnyVram = vramMb;
+                    if (vr.renderGpuName.empty() && bestDgpuVendor == 0) vr.renderGpuName = name;
                 }
 
                 bool ownsPrimary = false;
@@ -949,9 +952,36 @@ bool EnsureExeGpuPreferences(const std::wstring& exePath, bool allowSwapEffectUp
     return ok;
 }
 
-VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const AuthProof& proof) {
+std::string FormatShortRenderGpuName(const VrrAuditResult& vr) {
+    std::string raw = !vr.renderGpuName.empty() ? vr.renderGpuName : vr.gpuSummary;
+    size_t plusPos = raw.find(" + ");
+    if (plusPos != std::string::npos) raw = raw.substr(0, plusPos);
+    auto eraseToken = [&](const std::string& tok) {
+        size_t p = 0;
+        while ((p = raw.find(tok, p)) != std::string::npos) {
+            raw.erase(p, tok.size());
+        }
+    };
+    eraseToken("NVIDIA GeForce ");
+    eraseToken("NVIDIA ");
+    eraseToken("AMD Radeon(TM) ");
+    eraseToken("AMD Radeon ");
+    eraseToken("Intel(R) ");
+    eraseToken("(TM)");
+    eraseToken("(R)");
+    eraseToken(" GPU");
+    eraseToken(" Graphics");
+    while (raw.find("  ") != std::string::npos) {
+        raw.replace(raw.find("  "), 2, " ");
+    }
+    raw = Trim(raw);
+    if (raw.empty()) return "Standard GPU";
+    if (raw.size() > 22) raw = raw.substr(0, 21) + "...";
+    return raw;
+}
+
+VrrAuditResult AuditVrrHardware(const ModConfig& cfg) {
     VrrAuditResult vr;
-    if (!proof.isValid()) return vr;
 
     DetectDeviceTopology(vr);
     GetWindowsVersionBuild(vr.osMajor, vr.osBuild);
@@ -978,22 +1008,12 @@ VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const 
     vr.preflightPlan = ResolveDisplayPipelinePolicy(pin);
     vr.useOsFlipUpgrade = (vr.preflightPlan.effectivePipeline == PipelineMode::OsFlipUpgrade);
 
-    if (vr.preflightPlan.allowSwapEffectUpgradeWrite && vr.globalSwapBefore == SwapTokenState::Missing) {
-        if (EnableWinVrrReg(true, true)) {
-            winReg = ReadWinVrrReg();
-            vr.winVrrRegEnabled = (FindDxTokenCaseInsensitive(winReg, L"VRROptimizeEnable=1") != std::wstring::npos);
-        }
-    }
-
     if (vr.preflightPlan.probeAdlx) {
         CheckOrSetAdlxFreeSync(false, vr.adlxFreeSyncSupported, vr.adlxFreeSyncEnabled, vr.adlxChecked,
                                &vr.adlxSupportedCount, &vr.adlxEnabledCount);
     }
     if (vr.hasNvidiaGpu) {
         CheckOrSetNvDrsGsync(0, vr.nvDrsChecked, vr.nvVrrMode);
-        if (vr.isHybridIgpuDisplay && vr.nvDrsChecked && vr.nvVrrMode != 0) {
-            CheckOrSetNvDrsGsync(2, vr.nvDrsChecked, vr.nvVrrMode);
-        }
     }
 
     bool primaryIsAmd = (vr.primaryAdapterVendorId == 0x1002u) || (vr.isHybridIgpuDisplay && vr.hasAmdGpu);
@@ -1007,13 +1027,98 @@ VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const 
     }
 
     bool vrrCapableOrUnknown = (!vr.primaryVrrHardwareKnown || vr.primaryVrrHardwareSupported);
-    bool winOff = !vr.winVrrRegEnabled;
+    bool winOff = vrrCapableOrUnknown && !vr.winVrrRegEnabled;
     bool amdGlobalSwapOff = vr.preflightPlan.promptGlobalSwapEnable;
     bool amdOff = (primaryIsAmd && vr.adlxChecked && vr.adlxFreeSyncSupported && !vr.adlxFreeSyncEnabled);
     bool amdNeedManual = (primaryIsAmd && vr.primaryVrrHardwareSupported && !vr.adlxChecked);
     bool nvOff  = (primaryIsNvidia && vr.nvDrsChecked && vrrCapableOrUnknown && vr.nvVrrMode < 2u);
     vr.manualControlPanelNeeded = (amdNeedManual || nvOff);
     vr.needsPrompt = (winOff || amdGlobalSwapOff || amdOff || amdNeedManual || nvOff);
+    return vr;
+}
+
+void ApplyLaunchTimeVrrPolicies(VrrAuditResult& vr, const ModConfig& cfg) {
+    if (vr.preflightPlan.allowSwapEffectUpgradeWrite && vr.globalSwapBefore == SwapTokenState::Missing) {
+        if (EnableWinVrrReg(true, true)) {
+            std::wstring winReg = ReadWinVrrReg();
+            vr.winVrrRegEnabled = (FindDxTokenCaseInsensitive(winReg, L"VRROptimizeEnable=1") != std::wstring::npos);
+            vr.globalSwapBefore = InspectSwapEffectToken(winReg);
+        }
+    }
+    if (vr.hasNvidiaGpu && vr.isHybridIgpuDisplay && vr.nvDrsChecked && vr.nvVrrMode != 0) {
+        CheckOrSetNvDrsGsync(2, vr.nvDrsChecked, vr.nvVrrMode);
+    }
+    if (cfg.autoVrr == "YES" && vr.needsPrompt) {
+        ApplyRecommendedVrrFixes(vr);
+    }
+}
+
+bool ApplyRecommendedVrrFixes(VrrAuditResult& vr) {
+    bool primaryIsAmd = (vr.primaryAdapterVendorId == 0x1002u) || (vr.isHybridIgpuDisplay && vr.hasAmdGpu);
+    bool primaryIsNvidia = (!vr.isHybridIgpuDisplay && vr.hasNvidiaGpu &&
+                            (vr.primaryAdapterVendorId == 0x10DEu || vr.primaryAdapterVendorId == 0u));
+    bool vrrCapableOrUnknown = (!vr.primaryVrrHardwareKnown || vr.primaryVrrHardwareSupported);
+    bool winOff = vrrCapableOrUnknown && !vr.winVrrRegEnabled;
+    bool amdGlobalSwapOff = vr.preflightPlan.promptGlobalSwapEnable;
+    bool amdOff = (primaryIsAmd && vr.adlxChecked && vr.adlxFreeSyncSupported && !vr.adlxFreeSyncEnabled);
+    bool nvOff  = (primaryIsNvidia && vr.nvDrsChecked && vrrCapableOrUnknown && vr.nvVrrMode < 2u);
+
+    bool anyApplied = false;
+    if (winOff || amdGlobalSwapOff) {
+        if (EnableWinVrrReg(vr.preflightPlan.allowSwapEffectUpgradeWrite, false)) {
+            vr.winVrrRegEnabled = true;
+            anyApplied = true;
+        }
+    }
+    if (amdOff) {
+        CheckOrSetAdlxFreeSync(true, vr.adlxFreeSyncSupported, vr.adlxFreeSyncEnabled, vr.adlxChecked,
+                               &vr.adlxSupportedCount, &vr.adlxEnabledCount);
+        if (vr.adlxFreeSyncEnabled) anyApplied = true;
+    }
+    if (nvOff) {
+        CheckOrSetNvDrsGsync(1, vr.nvDrsChecked, vr.nvVrrMode);
+        if (vr.nvVrrMode >= 2u) anyApplied = true;
+    }
+
+    bool amdNeedManual = (primaryIsAmd && vr.primaryVrrHardwareSupported && !vr.adlxChecked);
+    bool stillWinOff = vrrCapableOrUnknown && !vr.winVrrRegEnabled;
+    bool stillAmdOff = (primaryIsAmd && vr.adlxChecked && vr.adlxFreeSyncSupported && !vr.adlxFreeSyncEnabled);
+    bool stillNvOff  = (primaryIsNvidia && vr.nvDrsChecked && vrrCapableOrUnknown && vr.nvVrrMode < 2u);
+    vr.manualControlPanelNeeded = (amdNeedManual || stillNvOff);
+    vr.needsPrompt = (stillWinOff || stillAmdOff || amdNeedManual || stillNvOff);
+    return anyApplied;
+}
+
+bool OpenGpuAppForVrr(const VrrAuditResult& vr) {
+    bool primaryIsAmd = (vr.primaryAdapterVendorId == 0x1002u) || (vr.isHybridIgpuDisplay && vr.hasAmdGpu);
+    bool primaryIsNvidia = (!vr.isHybridIgpuDisplay && vr.hasNvidiaGpu &&
+                            (vr.primaryAdapterVendorId == 0x10DEu || vr.primaryAdapterVendorId == 0u));
+    return OpenGpuControlPanel(primaryIsNvidia, primaryIsAmd);
+}
+
+VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const AuthProof& proof) {
+    VrrAuditResult vr;
+    if (!proof.isValid()) return vr;
+
+    vr = AuditVrrHardware(cfg);
+    if (vr.preflightPlan.allowSwapEffectUpgradeWrite && vr.globalSwapBefore == SwapTokenState::Missing) {
+        if (EnableWinVrrReg(true, true)) {
+            std::wstring winReg = ReadWinVrrReg();
+            vr.winVrrRegEnabled = (FindDxTokenCaseInsensitive(winReg, L"VRROptimizeEnable=1") != std::wstring::npos);
+        }
+    }
+    if (vr.hasNvidiaGpu && vr.isHybridIgpuDisplay && vr.nvDrsChecked && vr.nvVrrMode != 0) {
+        CheckOrSetNvDrsGsync(2, vr.nvDrsChecked, vr.nvVrrMode);
+    }
+
+    bool primaryIsAmd = (vr.primaryAdapterVendorId == 0x1002u) || (vr.isHybridIgpuDisplay && vr.hasAmdGpu);
+    bool primaryIsNvidia = (!vr.isHybridIgpuDisplay && vr.hasNvidiaGpu &&
+                            (vr.primaryAdapterVendorId == 0x10DEu || vr.primaryAdapterVendorId == 0u));
+    bool vrrCapableOrUnknown = (!vr.primaryVrrHardwareKnown || vr.primaryVrrHardwareSupported);
+    bool amdGlobalSwapOff = vr.preflightPlan.promptGlobalSwapEnable;
+    bool amdOff = (primaryIsAmd && vr.adlxChecked && vr.adlxFreeSyncSupported && !vr.adlxFreeSyncEnabled);
+    bool amdNeedManual = (primaryIsAmd && vr.primaryVrrHardwareSupported && !vr.adlxChecked);
+    bool nvOff  = (primaryIsNvidia && vr.nvDrsChecked && vrrCapableOrUnknown && vr.nvVrrMode < 2u);
 
     ConPrint(TR("  [2/5] System & GPU Topology : ", "  [2/5] \xD0\xA3\xD1\x81\xD1\x82\xD1\x80\xD0\xBE\xD0\xB9\xD1\x81\xD1\x82\xD0\xB2\xD0\xBE \xD0\xB8 GPU      : ") +
              vr.topologySummary + "\n");
@@ -1090,14 +1195,7 @@ VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const 
             }
         }
         if (doEnable) {
-            if (winOff || amdGlobalSwapOff) {
-                if (EnableWinVrrReg(vr.preflightPlan.allowSwapEffectUpgradeWrite, false)) vr.winVrrRegEnabled = true;
-            }
-            if (amdOff) {
-                CheckOrSetAdlxFreeSync(true, vr.adlxFreeSyncSupported, vr.adlxFreeSyncEnabled, vr.adlxChecked,
-                                       &vr.adlxSupportedCount, &vr.adlxEnabledCount);
-            }
-            if (nvOff)  CheckOrSetNvDrsGsync(1, vr.nvDrsChecked, vr.nvVrrMode);
+            ApplyRecommendedVrrFixes(vr);
             SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
             ConPrint(TR("  [+] VRR / FreeSync / G-SYNC optimizations applied!\n",
                         "  [+] \xD0\x9D\xD0\xB0\xD1\x81\xD1\x82\xD1\x80\xD0\xBE\xD0\xB9\xD0\xBA\xD0\xB8 VRR / FreeSync / G-SYNC \xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB5\xD0\xBD\xD1\x8B!\n"));

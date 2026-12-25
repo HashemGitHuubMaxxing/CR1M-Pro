@@ -27,6 +27,14 @@ jobs:
       - name: Checkout exact commit
         uses: actions/checkout@v4
 
+      - name: Setup pinned Rust toolchain (1.100.1 + x86_64-pc-windows-gnullvm)
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-gnullvm
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
+
       - name: Download & verify pinned LLVM-MinGW (20261117 UCRT x86_64)
         shell: pwsh
         run: |
@@ -40,6 +48,14 @@ jobs:
           }
           Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP -Force
           Remove-Item -LiteralPath $zip -Force
+
+      - name: Run C++20 core & Rust UI unit tests
+        shell: pwsh
+        run: |
+          $binDir = Join-Path $env:RUNNER_TEMP "llvm-mingw-20261117-ucrt-x86_64\bin"
+          $env:PATH = "$binDir;$env:PATH"
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build plain release twice & verify bit-for-bit reproducibility
         shell: pwsh
@@ -67,7 +83,7 @@ jobs:
           $sha = $env:GITHUB_SHA
 
           @(
-            "## Verified Reproducible Build (`llvm-mingw-20261117-ucrt-x86_64`)"
+            "## Verified Reproducible Build (`llvm-mingw-20261117-ucrt-x86_64` + Rust `1.100.1`)"
             ""
             "- **Commit:** ``$sha``"
             "- **Ref:** ``$($env:GITHUB_REF_NAME)``"
@@ -92,6 +108,12 @@ jobs:
     steps:
       - name: Checkout exact commit
         uses: actions/checkout@v4
+
+      - name: Setup pinned Rust toolchain (1.100.1 + x86_64-pc-windows-msvc)
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
+          rustup default 1.100.1
 
       - name: Setup MSVC x64 Developer Environment
         uses: ilammy/msvc-dev-cmd@v1

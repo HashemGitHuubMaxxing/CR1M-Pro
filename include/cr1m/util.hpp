@@ -35,13 +35,17 @@ std::string GetProgramDataBaseDir();
 bool        ReadRegCr1mStringW(const std::wstring& valName, std::string& outVal);
 bool        WriteRegCr1mStringW(const std::wstring& valName, const std::string& val);
 void        DeleteRegCr1mValueW(const std::wstring& valName);
+bool        IsPathInTempDirW(const std::wstring& path);
 bool        IsRunningFromTempZipW();
 
 void PurgeLegacyDebugLogs();
 void SetColor(WORD attr);
 void AcquireHighResTimerPeriod();
 void ReleaseHighResTimerPeriod();
-bool RelaunchSelfForTrialEnded(const std::string& cliLang = "", const std::string& trialStore = "");
+bool RelaunchSelfWithArgs(const std::wstring& args, bool withConsole);
+bool RelaunchSelfForTrialEnded(const std::string& cliLang = "",
+                               const std::string& trialStore = "",
+                               bool preserveCli = false);
 
 std::string BytesToLowerHex(const BYTE* b, size_t n);
 std::string BytesToUpperHex(const BYTE* b, size_t n);

@@ -5,15 +5,25 @@
 
 1. WHAT IS INCLUDED
 -------------------
+- Modern Desktop Companion & System Tray:
+  * Calm, lightweight native Direct2D companion app with Dark & Light themes
+    that match Windows automatically.
+  * Star your preferred Blitz edition (MS Store, Steam, or WGC) once, then
+    click CR1M Pro in the Windows system tray for 1 click activation.
+  * Launch or switch to any other installed Blitz edition directly from the
+    window or right click tray menu without changing your saved default.
+  * Optional hidden toggle inside Gear -> FPS & Pipeline -> Classic CMD
+    terminal to revert to the legacy console layout (press [G] in console
+    mode or pass --gui anytime to return to the modern desktop UI).
 - Universal Client Support: Works seamlessly with 64 bit (Microsoft Store /
   Xbox App) and 32 bit (Steam & Wargaming Game Center) editions of World of
-  Tanks Blitz from one single executable.
+  Tanks Blitz from one single standalone executable.
 - Update Resilient Architecture: Adapts cleanly across supported game updates,
   with signed hotfix fallback and clear status reporting per module.
 - Precision Frame Pacing: Synchronizes frame delivery to your monitor refresh
   rate at a VRR safe ceiling (up to 154 FPS) with ultra low frame time variance.
 - Preflight GPU & VRR Audit: Checks Windows VRR, DXGI Tearing, AMD FreeSync,
-  and NVIDIA G-SYNC/VRR, prompting to enable recommended settings if turned off.
+  and NVIDIA GSYNC / VRR, offering quick recommended fixes when turned off.
 - Precision 1:1 Mouse Aim:
   * Delivers crisp, linear 1:1 mouse response across Arcade & Sniper views.
   * Eliminates high FPS aim sluggishness, input drag, and micro deadzones.
@@ -25,49 +35,56 @@
 
 2. FREE TEST DRIVE & FIRST TIME ACTIVATION
 ------------------------------------------
-1. Extract CR1M Pro.exe (and optional config.txt) into a folder of your choice.
+1. Extract CR1M Pro.exe (and optional config.txt) into a normal folder of your
+   choice (do not run directly from inside a ZIP preview window).
 2. Double click CR1M Pro.exe.
    (Note: If Windows SmartScreen appears on first launch of an unsigned build,
    click "More info" -> "Run anyway".)
-3. Press [ENTER] to start your 15 minute Free Test Drive immediately, OR paste
-   your personal CR1M-XXXX-XXXX-XXXX license key from https://cr1m.net/buy.
+3. Click Start Free Test Drive to begin your 15 minute Free Test Drive
+   immediately, OR paste your personal CR1M-XXXX-XXXX-XXXX license key into
+   the inline bar and click Unlock (keys available at https://cr1m.net/buy).
 4. On first activation, CR1M Pro connects briefly over HTTPS to bind your
    key to this PC and downloads a cryptographically signed RSA 2048 offline
    receipt to %APPDATA%\CR1M_Pro_Mod\license.key.
    (Optional: you can also paste your CR1M-XXXX-XXXX-XXXX key into a file named
    license.key right next to CR1M Pro.exe to activate automatically on launch.)
-5. You can also paste your CR1M-XXXX-XXXX-XXXX key live mid game during your
+5. You can paste your CR1M-XXXX-XXXX-XXXX key live mid game during your
    15 minute Free Test Drive (or after it ends) using this exact same
    CR1M Pro.exe (no separate download is needed). If your Test Drive ends mid
-   match, Blitz stays safely playable at stock 60 FPS and you can press [R] in
-   the restarted window anytime to relaunch Blitz cleanly in stock vanilla mode.
+   match, Blitz stays safely playable at stock 60 FPS without crashing.
 6. Every launch after first activation verifies your RSA 2048 receipt locally
-   and works even when offline. (When online, CR1M Pro runs a quick read-only
-   check for signed updates and license status; pass --no-ota to skip update
-   checks.)
+   and works even when offline. (When online, CR1M Pro runs a quick read only
+   check for signed updates; pass --no-ota to skip update checks.)
 
-3. DAILY LAUNCH & MULTI CLIENT SELECTOR
----------------------------------------
-1. Run CR1M Pro.exe (recommended: launch Blitz directly through CR1M Pro
-   on Steam for best frame pacing, or attach while Blitz is open).
-   Tip (Steam): If you attach while already in game and notice Alt Tab or flip
-   stutter, press [R] when prompted to cleanly relaunch Steam through the mod.
-2. If you have more than one edition installed (Microsoft Store, Steam, WGC),
-   press M, S, or W and hit ENTER to choose which client to attach or launch.
-3. CR1M Pro synchronizes with the initialized game engine, activates all
-   optimizations, and confirms [SUCCESS]. If a new game update skips any module,
-   the terminal displays a direct link to check for updates.
-
-4. OPTIONAL CONFIGURATION (config.txt)
+3. DAILY LAUNCH & SYSTEM TRAY WORKFLOW
 --------------------------------------
-Place config.txt next to CR1M Pro.exe (or in %APPDATA%\CR1M_Pro_Mod\) to
-override defaults:
-  TargetFPS=AUTO        # AUTO (display synced <=154 FPS) or custom integer
-  Store=AUTO            # AUTO (prompts if >1 installed), MSSTORE, STEAM, or WGC
+1. Click the star on Microsoft Store, Steam, or WGC inside the CR1M Pro window
+   to save your preferred edition.
+2. Close the window to keep CR1M Pro quietly in your Windows system tray
+   (zero idle CPU).
+3. Left click the CR1M tray emblem once to launch and optimize your preferred
+   Blitz edition immediately. Double click the tray emblem to open the window,
+   or right click for instant client switching, Clean Relaunch, Updates, or Quit.
+4. Optional Startup: You can opt in to Start with Windows inside Gear Settings
+   (OFF by default; creates a visible shortcut in your user Startup folder).
+
+4. OPTIONAL CONFIGURATION (config.txt) & CLI FLAGS
+--------------------------------------------------
+Settings saved in the Gear popover persist in %APPDATA%\CR1M_Pro_Mod\ui_prefs.cfg
+and mirror to config.txt next to CR1M Pro.exe:
+  TargetFPS=AUTO        # AUTO (display synced <=154 FPS) or 30..154
+  Store=AUTO            # AUTO, MSSTORE, STEAM, or WGC
   AutoEnableVRR=ASK     # ASK, YES, or NO
-  Language=AUTO         # AUTO (detects PC language; asks EN/RU once on 1st run), EN, or RU
+  Language=AUTO         # AUTO, EN, or RU
   DisplayPipeline=AUTO  # AUTO (recommended), FLIP, or OS_UPGRADE
   PacerMode=AUTO        # AUTO (recommended), HYBRID, or SPIN
+  Theme=AUTO            # AUTO, DARK, or LIGHT
+  TrayLeftClick=LAUNCH  # LAUNCH or OPEN
+  MinimizeOnClose=YES   # YES or NO
+  ClassicConsole=NO     # NO (modern desktop UI) or YES (classic CMD terminal)
+
+CLI flags: --gui, --cli, --noprompt, --start-minimized, --quick-launch,
+--no-ota, --store=MSSTORE|STEAM|WGC, --lang=EN|RU, --version.
 
 5. UPDATES, SUPPORT & LICENSE RECOVERY
 --------------------------------------
@@ -75,5 +92,5 @@ Check for the latest release, recover a lost license key, or get setup help
 anytime at https://cr1m.net/buy or contact support@cr1m.net.
 
 ================================================================================
-                        CR1M Pro Mod v2.6.2 | Delivered by CR1M
+                        CR1M Pro Mod v2.7.0 | Delivered by CR1M
 ================================================================================

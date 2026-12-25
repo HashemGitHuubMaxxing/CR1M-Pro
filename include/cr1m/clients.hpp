@@ -26,6 +26,7 @@ struct ClientInventory {
 };
 
 DWORD           FindWotbPid(const std::string& storeFilter = "AUTO", DWORD ignorePid = 0);
+void            ScanRunningWotbPids(DWORD& outMs, DWORD& outSteam, DWORD& outWgc, DWORD ignorePid = 0);
 ClientInventory DiscoverClients();
 bool            CanLaunchStore(const std::string& store, const ClientInventory& inv,
                                const std::wstring& fallbackExe = L"");

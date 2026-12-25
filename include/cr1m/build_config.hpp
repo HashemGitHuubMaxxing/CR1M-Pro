@@ -52,7 +52,7 @@ static_assert(CR1M_BUILD_CHANNEL >= 1 && CR1M_BUILD_CHANNEL <= 3,
 
 #define CR1M_API_HOST     CR1M_STR(CR1M_API_HOST_RAW)
 #define CR1M_API_HOST_W   CR1M_WIDE(CR1M_STR(CR1M_API_HOST_RAW))
-#define CR1M_USER_AGENT_W L"CR1M-Pro-Mod/2.6.2"
+#define CR1M_USER_AGENT_W L"CR1M-Pro-Mod/2.7.0"
 
 static_assert(sizeof(CR1M_API_HOST) > 4,
               "CR1M_API_HOST_RAW must specify a valid hostname.");
@@ -67,6 +67,7 @@ static_assert(sizeof(CR1M_API_HOST) > 4,
 
 namespace cr1m {
 
+inline constexpr const char* kModVersion = "2.7.0";
 inline constexpr uint32_t kBuildChannelId = static_cast<uint32_t>(CR1M_BUILD_CHANNEL);
 inline constexpr const char* kBuildChannelLabel =
     (kBuildChannelId == 1u) ? "Release" :

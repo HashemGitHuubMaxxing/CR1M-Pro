@@ -56,7 +56,52 @@ PersistentHttpsClient& GetWatchdogHttpClient();
 void InitWatchdogCtrlLock();
 void ArmTrialCloseRevert(ModSessionState* sess, AuthSession* auth, AuthProof* proof);
 void DisarmTrialCloseRevert();
+void EmergencyRevertActiveTrialOnExit();
 BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType);
+
+struct TrialTickResult {
+    bool gameExited = false;
+    bool expired = false;
+    bool offlinePaused = false;
+    uint64_t remainingSec = 0;
+    uint64_t usedSec = 0;
+};
+
+class TrialWatchdogController {
+public:
+    TrialWatchdogController() = default;
+    ~TrialWatchdogController() { stopAndRevert(true); }
+
+    TrialWatchdogController(const TrialWatchdogController&) = delete;
+    TrialWatchdogController& operator=(const TrialWatchdogController&) = delete;
+
+    void start(AuthSession* auth, ModSessionState* sess, AuthProof* proof, uint32_t targetFps);
+    TrialTickResult tick();
+    void renewLeaseNow();
+    bool upgradeLiveAfterActivation(const std::string& activeKey, AuthProof newProof);
+    void stopAndRevert(bool fastShutdown = false, bool forceExpiredBudget = false);
+    bool isActive() const { return active_; }
+    uint64_t remainingSec() const { return lastRemSec_; }
+    uint64_t usedSec() const { return lastUsedSec_; }
+
+private:
+    bool             active_ = false;
+    AuthSession*     auth_ = nullptr;
+    ModSessionState* sess_ = nullptr;
+    AuthProof*       proof_ = nullptr;
+    uint32_t         targetFps_ = 60;
+    uint64_t         qpcFreq_ = 1;
+    LARGE_INTEGER    startQpc_{};
+    uint64_t         startWall_ = 0;
+    uint64_t         startMs_ = 0;
+    uint64_t         lastServerOkMs_ = 0;
+    uint64_t         serverFloorUsed_ = 0;
+    uint64_t         lastLocalSaveElapsed_ = 0;
+    uint64_t         nextServerSyncElapsed_ = 15;
+    uint64_t         lastLeaseElapsed_ = 0;
+    uint64_t         lastUsedSec_ = 0;
+    uint64_t         lastRemSec_ = TRIAL_BUDGET_SECONDS;
+};
 
 // Returns true when the 15-minute Free Test Drive expired and the caller should cleanly restart the terminal.
 bool RunLiveTrialWatchdog(AuthSession& auth,

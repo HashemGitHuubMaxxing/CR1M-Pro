@@ -41,6 +41,37 @@ enum class ActivateStatus {
     BadSignature
 };
 
+enum class AuthProbeState {
+    Licensed = 0,
+    TrialAvailable,
+    TrialExpired,
+    TrialOffline,
+    TrialRateLimited,
+    TrialServerError,
+    TrialIpLimit,
+    TrialRevokedHw,
+    TrialSpoofBlocked,
+    UpdateRequired,
+    LicenseRevoked
+};
+
+struct AuthProbeResult {
+    AuthProbeState state = AuthProbeState::TrialOffline;
+    DWORD httpCode = 0;
+    uint64_t trialRemainingSec = 0;
+    SignedReleaseManifest requiredOta{};
+    bool hasRequiredOta = false;
+    bool pendingPortableSpooferKey = false;
+    std::string portableRawKey;
+    bool storageSaveBlockedWarning = false;
+};
+
+enum class UiActivateOutcome {
+    Ok = 0,
+    NeedsSpooferConfirm,
+    Error
+};
+
 // Reusable warm WinHTTP HTTPS Keep-Alive connection for fast (<50ms) Trial heartbeats and CTRL_CLOSE syncs
 class PersistentHttpsClient final {
 public:
@@ -88,8 +119,9 @@ bool LoadOrFetchSignedSigManifest(bool is64, bool allowNetwork, SignedSigManifes
 
 void CleanupPreviousOtaBackup();
 void StartAsyncOtaUpdateCheck();
+void ResetAsyncOtaUpdateCheck();
 bool TryConsumeVerifiedOtaUpdate(SignedReleaseManifest& outManifest, DWORD maxWaitMs = 0);
-bool PerformVerifiedOtaUpdate(const SignedReleaseManifest& rel);
+bool PerformVerifiedOtaUpdate(const SignedReleaseManifest& rel, bool launchWithConsole = true);
 bool CleanupOtaOldFileAtPathForTest(const std::wstring& exePath);
 
 bool SaveLicenseReceiptAllSlots(const std::string& receipt);
@@ -120,9 +152,21 @@ ActivateStatus ActivateLicenseKeyOnline(const HwidBundle& hb,
                                         const std::string& licDir,
                                         const std::string& licPath,
                                         std::string& outLicenseKey,
-                                        std::optional<AuthProof>& outProof);
+                                        std::optional<AuthProof>& outProof,
+                                        bool* outSavedAny = nullptr);
 
 void PrintActivationError(ActivateStatus st);
+
+AuthProbeResult ProbeAuthAndTrialStatus(AuthSession& outAuth,
+                                        std::optional<AuthProof>& outProof);
+
+UiActivateOutcome ActivateLicenseKeyFromUi(const HwidBundle& hb,
+                                           const std::string& rawInput,
+                                           bool spooferConfirmed,
+                                           AuthSession& ioAuth,
+                                           std::optional<AuthProof>& outProof,
+                                           ActivateStatus& outErr,
+                                           bool* outSavedAny = nullptr);
 
 std::optional<AuthProof> EnsureAuthOrTrial(bool nonInteractive, AuthSession& outAuth,
                                            bool trialJustEnded = false,

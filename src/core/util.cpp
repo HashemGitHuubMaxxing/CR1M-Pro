@@ -345,12 +345,32 @@ void DeleteRegCr1mValueW(const std::wstring& valName) {
     }
 }
 
+bool IsPathInTempDirW(const std::wstring& path) {
+    if (path.empty()) return false;
+    std::string up = ToUpperAscii(WideToUtf8(path));
+    for (char& c : up) if (c == '/') c = '\\';
+    if (up.find("\\TEMP\\") != std::string::npos) return true;
+    wchar_t tmpBuf[MAX_PATH * 2]{};
+    DWORD tn = GetTempPathW(static_cast<DWORD>(sizeof(tmpBuf) / sizeof(tmpBuf[0])), tmpBuf);
+    if (tn > 0 && tn < sizeof(tmpBuf) / sizeof(tmpBuf[0])) {
+        std::string tmpUp = ToUpperAscii(WideToUtf8(std::wstring(tmpBuf, tn)));
+        for (char& c : tmpUp) if (c == '/') c = '\\';
+        while (!tmpUp.empty() && tmpUp.back() == '\\') tmpUp.pop_back();
+        if (!tmpUp.empty() && up.rfind(tmpUp + "\\", 0) == 0) return true;
+    }
+    return false;
+}
+
 bool IsRunningFromTempZipW() {
     wchar_t buf[MAX_PATH * 2]{};
     DWORD n = GetModuleFileNameW(NULL, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
     if (n == 0 || n >= static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]))) return false;
-    std::string p = ToUpperAscii(WideToUtf8(std::wstring(buf, n)));
-    return (p.find("\\TEMP\\") != std::string::npos) && (p.find(".ZIP\\") != std::string::npos);
+    std::wstring wpath(buf, n);
+    if (!IsPathInTempDirW(wpath)) return false;
+    std::string p = ToUpperAscii(WideToUtf8(wpath));
+    return (p.find(".ZIP\\") != std::string::npos) ||
+           (p.find("\\7Z") != std::string::npos) ||
+           (p.find("\\RAR$") != std::string::npos);
 }
 
 void PurgeLegacyDebugLogs() {
@@ -663,7 +683,7 @@ void ReleaseHighResTimerPeriod() {
     }
 }
 
-bool RelaunchSelfForTrialEnded(const std::string& cliLang, const std::string& trialStore) {
+bool RelaunchSelfWithArgs(const std::wstring& args, bool withConsole) {
     wchar_t exePath[MAX_PATH * 2]{};
     DWORD n = GetModuleFileNameW(NULL, exePath, static_cast<DWORD>(sizeof(exePath) / sizeof(exePath[0])));
     if (n == 0 || n >= static_cast<DWORD>(sizeof(exePath) / sizeof(exePath[0]))) {
@@ -673,28 +693,39 @@ bool RelaunchSelfForTrialEnded(const std::string& cliLang, const std::string& tr
     size_t slash = curExe.find_last_of(L"\\/");
     std::wstring curDir = (slash != std::wstring::npos) ? curExe.substr(0, slash) : L".";
 
-    std::wstring args = L"--trial-ended";
-    if (cliLang == "EN") args += L" --lang=en";
-    else if (cliLang == "RU") args += L" --lang=ru";
-    if (trialStore == "MSSTORE") args += L" --trial-store=MSSTORE";
-    else if (trialStore == "STEAM") args += L" --trial-store=STEAM";
-    else if (trialStore == "WGC") args += L" --trial-store=WGC";
-
-    std::wstring cmdLine = L"\"" + curExe + L"\" " + args;
+    std::wstring cmdLine = L"\"" + curExe + L"\"";
+    if (!args.empty()) {
+        cmdLine += L" ";
+        cmdLine += args;
+    }
     std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
     cmdBuf.push_back(L'\0');
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
+    DWORD flags = withConsole ? CREATE_NEW_CONSOLE : 0u;
     if (CreateProcessW(curExe.c_str(), cmdBuf.data(), NULL, NULL, FALSE,
-                       CREATE_NEW_CONSOLE, NULL, curDir.c_str(), &si, &pi)) {
+                       flags, NULL, curDir.c_str(), &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         return true;
     }
-    HINSTANCE r = ShellExecuteW(NULL, L"open", curExe.c_str(), args.c_str(), curDir.c_str(), SW_SHOWNORMAL);
-    return reinterpret_cast<uintptr_t>(r) > 32u;
+    HINSTANCE r = ShellExecuteW(NULL, L"open", curExe.c_str(),
+                                args.empty() ? NULL : args.c_str(), curDir.c_str(), SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(r) > 32;
+}
+
+bool RelaunchSelfForTrialEnded(const std::string& cliLang,
+                               const std::string& trialStore,
+                               bool preserveCli) {
+    std::wstring args = preserveCli ? L"--cli --trial-ended" : L"--trial-ended";
+    if (cliLang == "EN") args += L" --lang=en";
+    else if (cliLang == "RU") args += L" --lang=ru";
+    if (trialStore == "MSSTORE") args += L" --trial-store=MSSTORE";
+    else if (trialStore == "STEAM") args += L" --trial-store=STEAM";
+    else if (trialStore == "WGC") args += L" --trial-store=WGC";
+    return RelaunchSelfWithArgs(args, preserveCli);
 }
 
 } // namespace cr1m

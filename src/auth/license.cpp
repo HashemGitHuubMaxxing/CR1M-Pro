@@ -276,7 +276,9 @@ std::optional<AuthProof> TryLoadOrActivateReceiptText(const HwidBundle& hb,
                                                       bool nonInteractive,
                                                       std::string& outLicenseKey,
                                                       bool& outRevoked,
-                                                      std::string& outMismatchKey) {
+                                                      std::string& outMismatchKey,
+                                                      std::string* outPendingSpooferKey = nullptr,
+                                                      bool* outSavedAny = nullptr) {
     outRevoked = false;
     outLicenseKey.clear();
     std::string raw = Trim(rawText);
@@ -305,7 +307,6 @@ std::optional<AuthProof> TryLoadOrActivateReceiptText(const HwidBundle& hb,
             return std::nullopt;
         }
         if (!upgraded) {
-            // Auto-heal all 4 persistence slots from the verified receipt
             SaveLicenseReceiptAllSlots(StripWhitespace(raw));
         }
         return proof;
@@ -314,11 +315,15 @@ std::optional<AuthProof> TryLoadOrActivateReceiptText(const HwidBundle& hb,
     if (!sourceFilePath.empty()) {
         std::string normKey = NormalizeLicenseKeyPaste(raw);
         if (IsValidLicenseKeyFormat(normKey)) {
+            if (outPendingSpooferKey && hb.spoof.hasPurchaseWarning()) {
+                *outPendingSpooferKey = normKey;
+                return std::nullopt;
+            }
             if (!ConfirmSpooferBeforeBind(hb, nonInteractive)) return std::nullopt;
             ConPrint(TR("  [+] Found license.key — activating online...\n",
                         "  [+] \xD0\x9D\xD0\xB0\xD0\xB9\xD0\xB4\xD0\xB5\xD0\xBD license.key \xE2\x80\x94 \xD0\xB2\xD1\x8B\xD0\xBF\xD0\xBE\xD0\xBB\xD0\xBD\xD1\x8F\xD0\xB5\xD1\x82\xD1\x81\xD1\x8F \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD-\xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB0\xD1\x86\xD0\xB8\xD1\x8F...\n"));
             std::optional<AuthProof> proof;
-            ActivateStatus st = ActivateLicenseKeyOnline(hb, normKey, licDir, cachedLicPath, outLicenseKey, proof);
+            ActivateStatus st = ActivateLicenseKeyOnline(hb, normKey, licDir, cachedLicPath, outLicenseKey, proof, outSavedAny);
             if (st == ActivateStatus::Ok && proof) {
                 SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
                 ConPrint(TR("  [OK] License activated and bound to this PC!\n\n",
@@ -340,14 +345,17 @@ std::optional<AuthProof> TryLoadOrActivateKeyFile(const HwidBundle& hb,
                                                   bool nonInteractive,
                                                   std::string& outLicenseKey,
                                                   bool& outRevoked,
-                                                  std::string& outMismatchKey) {
+                                                  std::string& outMismatchKey,
+                                                  std::string* outPendingSpooferKey = nullptr,
+                                                  bool* outSavedAny = nullptr) {
     outRevoked = false;
     outLicenseKey.clear();
     if (filePath.empty()) return std::nullopt;
     std::string text;
     if (!ReadFileUtf8W(Utf8ToWide(filePath), text)) return std::nullopt;
     return TryLoadOrActivateReceiptText(hb, text, filePath, licDir, cachedLicPath,
-                                        nonInteractive, outLicenseKey, outRevoked, outMismatchKey);
+                                        nonInteractive, outLicenseKey, outRevoked, outMismatchKey,
+                                        outPendingSpooferKey, outSavedAny);
 }
 
 } // namespace
@@ -870,6 +878,28 @@ void StartAsyncOtaUpdateCheck() {
     }
 }
 
+void ResetAsyncOtaUpdateCheck() {
+    if (!gOtaState.started.load()) return;
+    if (gOtaState.hDoneEvent && WaitForSingleObject(gOtaState.hDoneEvent, 0) != WAIT_OBJECT_0) {
+        return; // still in flight
+    }
+    if (gOtaState.hThread) {
+        WaitForSingleObject(gOtaState.hThread, 200);
+        CloseHandle(gOtaState.hThread);
+        gOtaState.hThread = NULL;
+    }
+    if (gOtaState.hDoneEvent) {
+        CloseHandle(gOtaState.hDoneEvent);
+        gOtaState.hDoneEvent = NULL;
+    }
+    gOtaState.httpCode = 0;
+    gOtaState.rawResp.clear();
+    gOtaState.consumed = false;
+    gOtaState.hasVerified = false;
+    gOtaState.verified = SignedReleaseManifest{};
+    gOtaState.started.store(false);
+}
+
 bool TryConsumeVerifiedOtaUpdate(SignedReleaseManifest& outManifest, DWORD maxWaitMs) {
     outManifest = SignedReleaseManifest{};
     if (!gOtaState.started.load() || !gOtaState.hDoneEvent) return false;
@@ -911,7 +941,7 @@ bool TryConsumeVerifiedOtaUpdate(SignedReleaseManifest& outManifest, DWORD maxWa
     return false;
 }
 
-bool PerformVerifiedOtaUpdate(const SignedReleaseManifest& rel) {
+bool PerformVerifiedOtaUpdate(const SignedReleaseManifest& rel, bool launchWithConsole) {
     if (rel.version.empty() || rel.sha256.size() != 64 || rel.size < 100000ULL || rel.url.empty()) {
         return false;
     }
@@ -988,38 +1018,65 @@ bool PerformVerifiedOtaUpdate(const SignedReleaseManifest& rel) {
     SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
 
     std::wstring curDir = curExe.substr(0, curExe.find_last_of(L"\\/"));
-    std::wstring origArgs;
-    if (const wchar_t* rawCmd = GetCommandLineW()) {
-        const wchar_t* p = rawCmd;
-        while (*p == L' ' || *p == L'\t') ++p;
-        if (*p == L'"') {
-            ++p;
-            while (*p && *p != L'"') ++p;
-            if (*p == L'"') ++p;
-        } else {
-            while (*p && *p != L' ' && *p != L'\t') ++p;
+    std::wstring filteredArgs;
+    if (launchWithConsole) {
+        if (const wchar_t* rawCmd = GetCommandLineW()) {
+            const wchar_t* p = rawCmd;
+            while (*p == L' ' || *p == L'\t') ++p;
+            if (*p == L'"') {
+                ++p;
+                while (*p && *p != L'"') ++p;
+                if (*p == L'"') ++p;
+            } else {
+                while (*p && *p != L' ' && *p != L'\t') ++p;
+            }
+            while (*p == L' ' || *p == L'\t') ++p;
+            filteredArgs = p;
         }
-        while (*p == L' ' || *p == L'\t') ++p;
-        origArgs = p;
+    } else {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            for (int i = 1; i < argc; ++i) {
+                std::wstring a = argv[i];
+                if (_wcsicmp(a.c_str(), L"--start-minimized") == 0 ||
+                    _wcsicmp(a.c_str(), L"--quick-launch") == 0 ||
+                    _wcsicmp(a.c_str(), L"--trial-ended") == 0 ||
+                    _wcsicmp(a.c_str(), L"--ota-restart") == 0 ||
+                    _wcsnicmp(a.c_str(), L"--trial-store=", 14) == 0) {
+                    continue;
+                }
+                if (!filteredArgs.empty()) filteredArgs += L" ";
+                if (a.find(L' ') != std::wstring::npos) {
+                    filteredArgs += L"\"" + a + L"\"";
+                } else {
+                    filteredArgs += a;
+                }
+            }
+            LocalFree(argv);
+        }
+        if (!filteredArgs.empty()) filteredArgs += L" ";
+        filteredArgs += L"--ota-restart";
     }
     std::wstring cmdLine = L"\"" + curExe + L"\"";
-    if (!origArgs.empty()) {
+    if (!filteredArgs.empty()) {
         cmdLine += L" ";
-        cmdLine += origArgs;
+        cmdLine += filteredArgs;
     }
     std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
     cmdBuf.push_back(L'\0');
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
+    DWORD createFlags = launchWithConsole ? CREATE_NEW_CONSOLE : 0u;
     if (CreateProcessW(curExe.c_str(), cmdBuf.data(), NULL, NULL, FALSE,
-                       CREATE_NEW_CONSOLE, NULL, curDir.c_str(), &si, &pi)) {
+                       createFlags, NULL, curDir.c_str(), &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         return true;
     }
     ShellExecuteW(NULL, L"open", curExe.c_str(),
-                  origArgs.empty() ? NULL : origArgs.c_str(), curDir.c_str(), SW_SHOWNORMAL);
+                  filteredArgs.empty() ? NULL : filteredArgs.c_str(), curDir.c_str(), SW_SHOWNORMAL);
     return true;
 }
 
@@ -1380,9 +1437,11 @@ ActivateStatus ActivateLicenseKeyOnline(const HwidBundle& hb,
                                         const std::string& licDir,
                                         const std::string& licPath,
                                         std::string& outLicenseKey,
-                                        std::optional<AuthProof>& outProof) {
+                                        std::optional<AuthProof>& outProof,
+                                        bool* outSavedAny) {
     outLicenseKey.clear();
     outProof.reset();
+    if (outSavedAny) *outSavedAny = true;
 
     std::string key = NormalizeLicenseKeyPaste(rawInput);
     if (!IsValidLicenseKeyFormat(key)) {
@@ -1464,6 +1523,7 @@ ActivateStatus ActivateLicenseKeyOnline(const HwidBundle& hb,
         if (SaveLicenseKeyAtomic(licDir, licPath, receipt)) savedAny = true;
     }
     if (!savedAny) {
+        if (outSavedAny) *outSavedAny = false;
         SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
         ConPrint(TR("  [!] Warning: Windows security blocked saving the offline license file.\n"
                     "      Your key is active for this session; add CR1M Pro.exe to Defender Controlled Folder Access if prompted again.\n",
@@ -1513,6 +1573,232 @@ void PrintActivationError(ActivateStatus st) {
                     "  [X] \xD0\xA1\xD0\xB5\xD1\x80\xD0\xB2\xD0\xB5\xD1\x80 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB0\xD1\x86\xD0\xB8\xD0\xB8 \xD0\xB2\xD1\x80\xD0\xB5\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xBD\xD0\xBE \xD0\xBD\xD0\xB5\xD0\xB4\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xB5\xD0\xBD. \xD0\x9F\xD0\xBE\xD0\xBF\xD1\x80\xD0\xBE\xD0\xB1\xD1\x83\xD0\xB9\xD1\x82\xD0\xB5 \xD1\x87\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7 \xD0\xBD\xD0\xB5\xD1\x81\xD0\xBA\xD0\xBE\xD0\xBB\xD1\x8C\xD0\xBA\xD0\xBE \xD1\x81\xD0\xB5\xD0\xBA\xD1\x83\xD0\xBD\xD0\xB4.\n"));
     }
     SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+}
+
+AuthProbeResult ProbeAuthAndTrialStatus(AuthSession& outAuth,
+                                        std::optional<AuthProof>& outProof) {
+    AuthProbeResult res{};
+    outAuth = AuthSession{};
+    outProof.reset();
+
+    HwidBundle hb = ComputeHwidBundle();
+    outAuth.hb = hb;
+    outAuth.trialKeyId = (hb.coreId.size() >= 8) ? hb.coreId : hb.physTrialId;
+
+    std::string licDir = GetAppDataBaseDir();
+    std::string licPath = licDir + "\\license.key";
+
+    std::string activeKey;
+    std::string mismatchCandidateKey;
+    std::string pendingSpooferKey;
+    bool savedAny = true;
+    bool wasRevoked = false;
+
+    auto tryFileSlot = [&](const std::string& p) -> std::optional<AuthProof> {
+        if (p.empty()) return std::nullopt;
+        return TryLoadOrActivateKeyFile(hb, p, licDir, licPath, true,
+                                        activeKey, wasRevoked, mismatchCandidateKey,
+                                        &pendingSpooferKey, &savedAny);
+    };
+
+    if (auto proof = tryFileSlot(licPath)) {
+        outAuth.licensed = true;
+        outAuth.licenseKey = activeKey;
+        outProof = std::move(proof);
+        res.state = AuthProbeState::Licensed;
+        res.storageSaveBlockedWarning = !savedAny;
+        return res;
+    }
+    if (!wasRevoked) {
+        std::string localDir = GetLocalAppDataBaseDir();
+        if (!localDir.empty() && localDir != licDir) {
+            if (auto proof = tryFileSlot(localDir + "\\license.key")) {
+                outAuth.licensed = true;
+                outAuth.licenseKey = activeKey;
+                outProof = std::move(proof);
+                res.state = AuthProbeState::Licensed;
+                res.storageSaveBlockedWarning = !savedAny;
+                return res;
+            }
+        }
+    }
+    if (!wasRevoked) {
+        std::string regReceipt;
+        if (ReadRegCr1mStringW(L"LicenseReceipt", regReceipt) && !regReceipt.empty()) {
+            if (auto proof = TryLoadOrActivateReceiptText(hb, regReceipt, "", licDir, licPath,
+                                                          true, activeKey, wasRevoked, mismatchCandidateKey)) {
+                outAuth.licensed = true;
+                outAuth.licenseKey = activeKey;
+                outProof = std::move(proof);
+                res.state = AuthProbeState::Licensed;
+                return res;
+            }
+        }
+    }
+    if (!wasRevoked) {
+        std::string progDir = GetProgramDataBaseDir();
+        if (!progDir.empty() && progDir != licDir) {
+            if (auto proof = tryFileSlot(progDir + "\\license.key")) {
+                outAuth.licensed = true;
+                outAuth.licenseKey = activeKey;
+                outProof = std::move(proof);
+                res.state = AuthProbeState::Licensed;
+                res.storageSaveBlockedWarning = !savedAny;
+                return res;
+            }
+        }
+    }
+    if (!wasRevoked) {
+        std::string keyCandidates[2] = { GetExeDirA() + "\\license.key", "license.key" };
+        for (const auto& kp : keyCandidates) {
+            if (kp == licPath) continue;
+            if (auto proof = tryFileSlot(kp)) {
+                outAuth.licensed = true;
+                outAuth.licenseKey = activeKey;
+                outProof = std::move(proof);
+                res.state = AuthProbeState::Licensed;
+                res.storageSaveBlockedWarning = !savedAny;
+                return res;
+            }
+            if (wasRevoked) break;
+        }
+    }
+
+    if (!wasRevoked && !mismatchCandidateKey.empty()) {
+        std::optional<AuthProof> reboundProof;
+        ActivateStatus st = ActivateLicenseKeyOnline(hb, mismatchCandidateKey, licDir, licPath,
+                                                     activeKey, reboundProof, &savedAny);
+        if (st == ActivateStatus::Ok && reboundProof) {
+            outAuth.licensed = true;
+            outAuth.licenseKey = activeKey;
+            outProof = std::move(reboundProof);
+            res.state = AuthProbeState::Licensed;
+            res.storageSaveBlockedWarning = !savedAny;
+            return res;
+        }
+        if (st == ActivateStatus::Revoked) {
+            wasRevoked = true;
+            DeleteLicenseReceiptAllSlots();
+        } else if (st == ActivateStatus::NetworkError || st == ActivateStatus::ServerError ||
+                   st == ActivateStatus::RateLimited) {
+            // Preserve local receipt so user does not lose their key when temporarily offline
+            res.state = (st == ActivateStatus::RateLimited)
+                ? AuthProbeState::TrialRateLimited
+                : ((st == ActivateStatus::ServerError) ? AuthProbeState::TrialServerError : AuthProbeState::TrialOffline);
+            return res;
+        }
+    }
+
+    if (!wasRevoked) {
+        std::string tombKey, tombVerdict;
+        if (LoadAnyLocalRevocationTombstone(licDir, hb, tombKey, tombVerdict)) {
+            wasRevoked = true;
+        }
+    }
+
+    if (!pendingSpooferKey.empty()) {
+        res.pendingPortableSpooferKey = true;
+        res.portableRawKey = pendingSpooferKey;
+    }
+
+    if (wasRevoked) {
+        res.state = AuthProbeState::LicenseRevoked;
+        return res;
+    }
+
+    bool spoofBlocked = hb.spoof.hasTrialBlockFlag();
+    ServerTrialStatus srvTrial = QueryServerTrialPeek(hb);
+    res.httpCode = srvTrial.httpCode;
+
+    uint64_t localUsed = LoadLocalTrialUsedSeconds(outAuth.trialKeyId);
+    if (!hb.physTrialId.empty() && hb.physTrialId != outAuth.trialKeyId) {
+        localUsed = std::max(localUsed, LoadLocalTrialUsedSeconds(hb.physTrialId));
+    }
+    uint64_t mergedUsed = std::max(srvTrial.usedSeconds, localUsed);
+    if (mergedUsed > TRIAL_BUDGET_SECONDS) mergedUsed = TRIAL_BUDGET_SECONDS;
+    if (srvTrial.networkOk && localUsed > srvTrial.usedSeconds && localUsed > 0 && !srvTrial.blockedByIpLimit) {
+        SyncServerTrialUsageEx(hb, "", mergedUsed, false, nullptr, 1500, 2000);
+    }
+    if (srvTrial.networkOk && mergedUsed > 0 && !srvTrial.blockedByIpLimit) {
+        SaveLocalTrialUsedSeconds(outAuth.trialKeyId, mergedUsed);
+    }
+
+    bool trialOffline = !srvTrial.networkOk;
+    bool locallyExhausted = (localUsed >= TRIAL_BUDGET_SECONDS) ||
+                            (srvTrial.expired && !srvTrial.blockedByIpLimit && !srvTrial.blockedByRevokedLicense);
+    uint64_t remaining = (srvTrial.expired || mergedUsed >= TRIAL_BUDGET_SECONDS)
+        ? 0ULL
+        : (TRIAL_BUDGET_SECONDS - mergedUsed);
+    res.trialRemainingSec = remaining;
+
+    if (remaining > 0 && !spoofBlocked && !trialOffline && !srvTrial.updateRequired) {
+        auto trialProof = ActivateTrialTokenFromPub();
+        if (trialProof) {
+            uint64_t sysWall = GetUnixUtcSeconds();
+            outAuth.trialActive = true;
+            outAuth.trialUsedSec = mergedUsed;
+            outAuth.trialRemainingSec = remaining;
+            outAuth.maxWallSec = sysWall;
+            outAuth.firstWallSec = sysWall;
+            outProof = std::move(trialProof);
+            res.state = AuthProbeState::TrialAvailable;
+            return res;
+        }
+    }
+
+    if (srvTrial.updateRequired) {
+        StartAsyncOtaUpdateCheck();
+        if (TryConsumeVerifiedOtaUpdate(res.requiredOta, 1500u)) {
+            res.hasRequiredOta = true;
+        }
+        res.state = AuthProbeState::UpdateRequired;
+    } else if (srvTrial.blockedByIpLimit) {
+        res.state = AuthProbeState::TrialIpLimit;
+    } else if (srvTrial.blockedByRevokedLicense) {
+        res.state = AuthProbeState::TrialRevokedHw;
+    } else if (trialOffline && !locallyExhausted) {
+        if (srvTrial.httpCode == 429) res.state = AuthProbeState::TrialRateLimited;
+        else if (srvTrial.httpCode >= 500) res.state = AuthProbeState::TrialServerError;
+        else res.state = AuthProbeState::TrialOffline;
+    } else if (spoofBlocked && !locallyExhausted) {
+        res.state = AuthProbeState::TrialSpoofBlocked;
+    } else {
+        res.state = AuthProbeState::TrialExpired;
+    }
+    return res;
+}
+
+UiActivateOutcome ActivateLicenseKeyFromUi(const HwidBundle& hb,
+                                           const std::string& rawInput,
+                                           bool spooferConfirmed,
+                                           AuthSession& ioAuth,
+                                           std::optional<AuthProof>& outProof,
+                                           ActivateStatus& outErr,
+                                           bool* outSavedAny) {
+    outErr = ActivateStatus::Ok;
+    if (outSavedAny) *outSavedAny = true;
+    std::string normKey = NormalizeLicenseKeyPaste(rawInput);
+    if (!IsValidLicenseKeyFormat(normKey)) {
+        outErr = ActivateStatus::InvalidFormat;
+        return UiActivateOutcome::Error;
+    }
+    if (hb.spoof.hasPurchaseWarning() && !spooferConfirmed) {
+        return UiActivateOutcome::NeedsSpooferConfirm;
+    }
+    std::string licDir = GetAppDataBaseDir();
+    std::string licPath = licDir + "\\license.key";
+    std::string activeKey;
+    std::optional<AuthProof> proof;
+    ActivateStatus st = ActivateLicenseKeyOnline(hb, normKey, licDir, licPath, activeKey, proof, outSavedAny);
+    if (st == ActivateStatus::Ok && proof) {
+        ioAuth.licensed = true;
+        ioAuth.trialActive = false;
+        ioAuth.licenseKey = activeKey;
+        outProof = std::move(proof);
+        return UiActivateOutcome::Ok;
+    }
+    outErr = st;
+    return UiActivateOutcome::Error;
 }
 
 std::optional<AuthProof> EnsureAuthOrTrial(bool nonInteractive, AuthSession& outAuth,

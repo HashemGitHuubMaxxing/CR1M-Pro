@@ -1,11 +1,21 @@
 #include <winver.h>
+#include "cr1m/resource_ids.hpp"
 
-1 ICON "cr1m_icon.ico"
-1 24 "cr1m.manifest"
+IDI_CR1M_APP               ICON   "cr1m_icon.ico"
+IDI_CR1M_TRAY_DARK_IDLE    ICON   "tray_c_dark_idle.ico"
+IDI_CR1M_TRAY_DARK_ACTIVE  ICON   "tray_c_dark_active.ico"
+IDI_CR1M_TRAY_LIGHT_IDLE   ICON   "tray_c_light_idle.ico"
+IDI_CR1M_TRAY_LIGHT_ACTIVE ICON   "tray_c_light_active.ico"
+1                          24     "cr1m.manifest"
+
+IDR_CR1M_LOGO_DARK         RCDATA "logo_wordmark_dark.png"
+IDR_CR1M_LOGO_LIGHT        RCDATA "logo_wordmark_light.png"
+IDR_CR1M_TOAST_DARK        RCDATA "toast_c_dark_96.png"
+IDR_CR1M_TOAST_LIGHT       RCDATA "toast_c_light_96.png"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,6,2,0
- PRODUCTVERSION 2,6,2,0
+ FILEVERSION 2,7,0,0
+ PRODUCTVERSION 2,7,0,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -18,12 +28,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "CR1M\0"
             VALUE "FileDescription",  "CR1M Pro Mod - World of Tanks Blitz Optimizer\0"
-            VALUE "FileVersion",      "2.6.2.0\0"
+            VALUE "FileVersion",      "2.7.0.0\0"
             VALUE "InternalName",     "CR1M Pro\0"
             VALUE "LegalCopyright",   "Copyright (c) 2026 CR1M\0"
             VALUE "OriginalFilename", "CR1M Pro.exe\0"
             VALUE "ProductName",      "CR1M Pro Mod\0"
-            VALUE "ProductVersion",   "2.6.2.0\0"
+            VALUE "ProductVersion",   "2.7.0.0\0"
         END
     END
     BLOCK "VarFileInfo"
