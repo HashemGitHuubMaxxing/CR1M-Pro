@@ -54,10 +54,20 @@ fn default_text_size() -> String {
     "NORMAL".to_string()
 }
 
+fn default_smooth_vrr_cap() -> bool {
+    true
+}
+
+fn default_gpu_panel_vendor() -> String {
+    "WINDOWS".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModConfigSnap {
     pub target_fps_override: i32,
+    #[serde(default = "default_smooth_vrr_cap")]
+    pub smooth_vrr_cap: bool,
     pub store: String,
     pub auto_vrr: String,
     pub language: String,
@@ -72,12 +82,19 @@ pub struct ModConfigSnap {
     pub minimize_on_close: bool,
     pub start_with_windows: bool,
     pub classic_console_mode: bool,
+    #[serde(default)]
+    pub window_width: i32,
+    #[serde(default)]
+    pub window_height: i32,
+    #[serde(default)]
+    pub window_maximized: bool,
 }
 
 impl Default for ModConfigSnap {
     fn default() -> Self {
         Self {
             target_fps_override: 0,
+            smooth_vrr_cap: true,
             store: "AUTO".to_string(),
             auto_vrr: "ASK".to_string(),
             language: "AUTO".to_string(),
@@ -90,6 +107,9 @@ impl Default for ModConfigSnap {
             minimize_on_close: true,
             start_with_windows: false,
             classic_console_mode: false,
+            window_width: 0,
+            window_height: 0,
+            window_maximized: false,
         }
     }
 }
@@ -118,12 +138,20 @@ pub struct UiSnapshot {
     pub monitor_hz: i32,
     pub target_fps: i32,
     pub trial_remaining_sec: u64,
+    #[serde(default)]
+    pub cooldown_retry_after_sec: u64,
     pub masked_key: String,
     pub gpu_label: String,
     pub pipeline_label: String,
     pub vrr_supported: bool,
     pub vrr_needs_fix: bool,
     pub vrr_manual_app_hint: bool,
+    #[serde(default)]
+    pub win_vrr_enabled: bool,
+    #[serde(default)]
+    pub vrr_driver_off: bool,
+    #[serde(default = "default_gpu_panel_vendor")]
+    pub gpu_panel_vendor: String,
     pub show_pipeline_toggle: bool,
     pub needs_clean_relaunch: bool,
     pub ota_ready: bool,
@@ -134,6 +162,8 @@ pub struct UiSnapshot {
     pub banner_text: String,
     pub pending_spoofer_key: String,
     pub show_window_seq: u64,
+    #[serde(default)]
+    pub applied_prefs_seq: u64,
     pub blitz_running_vanilla: bool,
     pub clients: ClientInventorySnap,
     pub cfg: ModConfigSnap,
@@ -148,19 +178,23 @@ impl Default for UiSnapshot {
             lang: "EN".to_string(),
             channel_label: "RELEASE".to_string(),
             is_release_channel: true,
-            mod_version: "2.7.0".to_string(),
+            mod_version: "2.8.1".to_string(),
             preferred_client: "AUTO".to_string(),
             active_client: String::new(),
             active_pid: 0,
             monitor_hz: 60,
             target_fps: 60,
             trial_remaining_sec: 0,
+            cooldown_retry_after_sec: 0,
             masked_key: String::new(),
             gpu_label: String::new(),
             pipeline_label: "DX11 Flip".to_string(),
             vrr_supported: false,
             vrr_needs_fix: false,
             vrr_manual_app_hint: false,
+            win_vrr_enabled: false,
+            vrr_driver_off: false,
+            gpu_panel_vendor: "WINDOWS".to_string(),
             show_pipeline_toggle: false,
             needs_clean_relaunch: false,
             ota_ready: false,
@@ -171,6 +205,7 @@ impl Default for UiSnapshot {
             banner_text: String::new(),
             pending_spoofer_key: String::new(),
             show_window_seq: 0,
+            applied_prefs_seq: 0,
             blitz_running_vanilla: false,
             clients: ClientInventorySnap::default(),
             cfg: ModConfigSnap::default(),
@@ -192,6 +227,38 @@ impl UiSnapshot {
         self.auth_state == "TrialAvailable"
     }
 
+    pub fn is_paid_blocked(&self) -> bool {
+        matches!(
+            self.auth_state.as_str(),
+            "PaidCooldown" | "PaidTransfersLocked" | "PaidOffline"
+        )
+    }
+
+    pub fn short_version_label(&self) -> String {
+        let mut parts = self.mod_version.trim().split('.');
+        let short = match (parts.next(), parts.next(), parts.next()) {
+            (Some(maj), Some(min), Some(pat))
+                if !maj.is_empty() && !min.is_empty() && !pat.is_empty() && pat != "0" =>
+            {
+                format!("v{maj}.{min}.{pat}")
+            }
+            (Some(maj), Some(min), _) if !maj.is_empty() && !min.is_empty() => {
+                format!("v{maj}.{min}")
+            }
+            _ => "v2.8.1".to_string(),
+        };
+        if self.is_release_channel {
+            short
+        } else {
+            let tag = match self.channel_label.as_str() {
+                "Beta" => "Beta".to_string(),
+                "Internal" => "Int".to_string(),
+                other => other.chars().take(4).collect::<String>(),
+            };
+            format!("{short} {tag}")
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         self.phase == "Active"
     }
@@ -204,6 +271,10 @@ impl UiSnapshot {
         !self.is_licensed() && self.phase != "Initializing"
     }
 
+    pub fn vrr_needs_enable(&self) -> bool {
+        !self.win_vrr_enabled || self.vrr_driver_off
+    }
+
     pub fn effective_preferred_store(&self) -> Option<&str> {
         let s = self.preferred_client.as_str();
         if matches!(s, "MSSTORE" | "STEAM" | "WGC") && self.clients.is_installed(s) {
@@ -212,6 +283,44 @@ impl UiSnapshot {
             self.clients.single_installed_store()
         }
     }
+}
+
+pub fn compute_vrr_smooth_ceiling(monitor_hz: i32) -> i32 {
+    if monitor_hz >= 240 {
+        return 225;
+    }
+    if monitor_hz >= 170 {
+        let drop = ((monitor_hz * monitor_hz + 4095) / 4096).max(3);
+        return (monitor_hz - drop).clamp(154, 225);
+    }
+    if monitor_hz >= 160 {
+        return 154;
+    }
+    if monitor_hz >= 140 {
+        return 136;
+    }
+    if monitor_hz >= 120 {
+        return 114;
+    }
+    if monitor_hz >= 100 {
+        return monitor_hz - 5;
+    }
+    if monitor_hz >= 70 {
+        return monitor_hz - 3;
+    }
+    120
+}
+
+pub fn compute_safe_target_fps(cfg: &ModConfigSnap, monitor_hz: i32) -> i32 {
+    // Smooth VRR cap is permanently enforced (max 225 FPS) for tear free, zero slow-motion pacing.
+    if cfg.target_fps_override >= 30 {
+        let req = cfg.target_fps_override.min(225);
+        if monitor_hz >= 70 {
+            return req.min(compute_vrr_smooth_ceiling(monitor_hz));
+        }
+        return req;
+    }
+    compute_vrr_smooth_ceiling(monitor_hz)
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -290,7 +399,7 @@ mod native {
         unsafe {
             let p = cr1m_mod_version();
             if p.is_null() {
-                "2.7.0".to_string()
+                "2.8.1".to_string()
             } else {
                 CStr::from_ptr(p).to_string_lossy().into_owned()
             }
@@ -390,7 +499,19 @@ mod native {
         }
 
         pub fn update_prefs(&self, cfg: &ModConfigSnap) {
-            if let Ok(json) = serde_json::to_string(cfg) {
+            self.update_prefs_with_seq(cfg, 0);
+        }
+
+        pub fn update_prefs_with_seq(&self, cfg: &ModConfigSnap, prefs_seq: u64) {
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct PrefsPayload<'a> {
+                #[serde(flatten)]
+                cfg: &'a ModConfigSnap,
+                prefs_seq: u64,
+            }
+            let payload = PrefsPayload { cfg, prefs_seq };
+            if let Ok(json) = serde_json::to_string(&payload) {
                 if let Ok(c) = CString::new(json) {
                     unsafe { cr1m_engine_update_prefs_json(self.raw, c.as_ptr()) };
                 }
@@ -459,13 +580,14 @@ mod tests {
             "lang":"FR",
             "channelLabel":"RELEASE",
             "isReleaseChannel":true,
-            "modVersion":"2.7.0",
+            "modVersion":"2.8.1",
             "preferredClient":"MSSTORE",
             "activeClient":"MSSTORE",
             "activePid":4242,
             "monitorHz":144,
             "targetFps":144,
             "trialRemainingSec":0,
+            "cooldownRetryAfterSec":81900,
             "maskedKey":"CR1M-****-****-9F2A",
             "gpuLabel":"RTX 4070",
             "pipelineLabel":"DX11 Flip",
@@ -486,6 +608,7 @@ mod tests {
             "clients":{"hasMs":true,"hasSteam":true,"hasWgc":false,"pidMs":4242,"pidSteam":0,"pidWgc":0},
             "cfg":{
                 "targetFpsOverride":0,
+                "smoothVrrCap":true,
                 "store":"MSSTORE",
                 "autoVrr":"YES",
                 "language":"AUTO",
@@ -497,16 +620,40 @@ mod tests {
                 "trayLeftClick":"LAUNCH",
                 "minimizeOnClose":true,
                 "startWithWindows":false,
-                "classicConsoleMode":false
+                "classicConsoleMode":false,
+                "windowWidth":760,
+                "windowHeight":640,
+                "windowMaximized":true
             },
             "latestToast":{"seq":2,"title":"CR1M Pro","subtitle":"144 FPS","openWindowOnClick":false}
         }"#;
-        let snap = UiSnapshot::from_json(sample).expect("snapshot JSON must deserialize cleanly");
+        let mut snap = UiSnapshot::from_json(sample).expect("snapshot JSON must deserialize cleanly");
         assert!(snap.is_licensed());
         assert!(snap.is_active());
+        assert!(!snap.is_paid_blocked());
+        assert_eq!(snap.short_version_label(), "v2.8.1");
+        snap.is_release_channel = false;
+        snap.channel_label = "Beta".to_string();
+        assert_eq!(snap.short_version_label(), "v2.8.1 Beta");
+        snap.mod_version = "2.8.0".to_string();
+        assert_eq!(snap.short_version_label(), "v2.8 Beta");
+        snap.mod_version = "2.8.1".to_string();
+        snap.is_release_channel = true;
+        snap.channel_label = "Release".to_string();
+        assert_eq!(snap.cooldown_retry_after_sec, 81900);
+        assert_eq!(snap.cfg.window_width, 760);
+        assert_eq!(snap.cfg.window_height, 640);
+        assert!(snap.cfg.window_maximized);
         assert_eq!(snap.lang, "FR");
         assert_eq!(snap.cfg.text_size, "LARGE");
         assert_eq!(snap.cfg.detected_country, "FR");
+        assert!(snap.cfg.smooth_vrr_cap);
         assert_eq!(snap.cfg.display_pipeline, "FLIP");
+
+        for st in ["PaidCooldown", "PaidTransfersLocked", "PaidOffline"] {
+            snap.auth_state = st.to_string();
+            assert!(snap.is_paid_blocked());
+            assert!(snap.should_show_key_strip());
+        }
     }
 }

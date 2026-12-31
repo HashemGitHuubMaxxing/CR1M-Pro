@@ -126,13 +126,18 @@ UmdVendor           DetectProcessLoadedUmdVendor(DWORD pid);
 
 EdidVrrCaps    ParseEdidVrrCapabilities(std::span<const uint8_t> edid, bool isDigitalVrrCapableLink);
 int            DetectMaxMonitorHz();
+int            DetectProcessMonitorHz(DWORD pid, int fallbackHz = 0);
+int            ComputeVrrSmoothCeiling(int monitorHz);
 int            ComputeSafeTargetFps(const ModConfig& cfg, int monitorHz);
 bool           EnsureExeGpuPreferences(const std::wstring& exePath,
                                        bool allowSwapEffectUpgrade = false,
                                        SwapTokenState* outSwapBefore = nullptr);
 VrrAuditResult AuditVrrHardware(const ModConfig& cfg);
+void           RefreshWinVrrRegStatus(VrrAuditResult& vr);
+std::string    GetGpuPanelVendorLabel(const VrrAuditResult& vr);
+bool           IsDriverVrrOff(const VrrAuditResult& vr);
 void           ApplyLaunchTimeVrrPolicies(VrrAuditResult& vr, const ModConfig& cfg);
-bool           ApplyRecommendedVrrFixes(VrrAuditResult& vr);
+bool           ApplyRecommendedVrrFixes(VrrAuditResult& vr, bool forceEnableWinVrr = false);
 bool           OpenGpuAppForVrr(const VrrAuditResult& vr);
 std::string    FormatShortRenderGpuName(const VrrAuditResult& vr);
 VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const AuthProof& proof);

@@ -9,8 +9,12 @@
 
 namespace cr1m {
 
+inline constexpr int kMinTargetFps = 30;
+inline constexpr int kMaxTargetFps = 225;
+
 struct ModConfig {
     int targetFpsOverride       = 0;        // 0 = AUTO
+    bool smoothVrrCap           = true;     // Always enforced: keeps FPS safely below monitor Hz (max 225)
     std::string store           = "AUTO";   // AUTO | MSSTORE | STEAM | WGC
     std::string autoVrr         = "ASK";    // ASK | YES | NO
     std::string language        = "AUTO";   // AUTO | EN | RU | FR | TR | AR | PL
@@ -25,6 +29,11 @@ struct ModConfig {
     bool minimizeOnClose        = true;
     bool startWithWindows       = false;    // Opt in only (Startup Folder .lnk)
     bool classicConsoleMode     = false;    // Hidden in Advanced; off by default
+
+    // Resizable native window geometry persistence (v2.8.0; 0 = use DPI default)
+    int  windowWidth            = 0;
+    int  windowHeight           = 0;
+    bool windowMaximized        = false;
 };
 
 std::string GetExeDirA();

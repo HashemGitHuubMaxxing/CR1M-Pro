@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -86,12 +87,16 @@ struct UiSnapshot {
     int monitorHz = 60;
     int targetFps = 60;
     uint64_t trialRemainingSec = 0;
+    uint64_t cooldownRetryAfterSec = 0;
     std::string maskedKey;
     std::string gpuLabel;
     std::string pipelineLabel;
     bool vrrSupported = false;
     bool vrrNeedsFix = false;
     bool vrrManualAppHint = false;
+    bool winVrrEnabled = false;
+    bool vrrDriverOff = false;
+    std::string gpuPanelVendor = "WINDOWS";
     bool showPipelineToggle = false;
     bool needsCleanRelaunch = false;
     bool otaReady = false;
@@ -104,6 +109,7 @@ struct UiSnapshot {
     std::string pendingSpooferKey;
     ToastEvent latestToast{};
     uint64_t showWindowSeq = 0;
+    uint64_t appliedPrefsSeq = 0;
     bool blitzRunningVanilla = false;
 };
 
@@ -138,7 +144,7 @@ public:
     void requestLaunchOrSwitchClient(const std::string& store, bool forceRelaunch = false);
     void requestSetPreferredClient(const std::string& store);
     void requestSubmitLicenseKey(const std::string& rawKey, bool confirmSpoofer = false);
-    void requestUpdatePrefs(const ModConfig& updated);
+    void requestUpdatePrefs(const ModConfig& updated, uint64_t prefsSeq = 0);
     void requestApplyVrrFix();
     void requestOpenGpuApp();
     void requestCheckUpdates();
@@ -173,6 +179,7 @@ private:
         std::string strArg;
         bool boolArg = false;
         ModConfig cfgArg{};
+        uint64_t seqArg = 0;
         UiActivateOutcome actOutcome = UiActivateOutcome::Error;
         ActivateStatus actErr = ActivateStatus::ServerError;
         bool actSavedAny = true;
@@ -188,7 +195,8 @@ private:
     void handleInit();
     void handleActivatePreferred(bool fromTrayClick);
     void handleLaunchOrSwitch(const std::string& store, bool forceRelaunch);
-    void handleApplyPrefs(const ModConfig& updated);
+    void handleApplyPrefs(const ModConfig& updated, uint64_t prefsSeq);
+    void applyLiveTargetFpsUpdateOnWorker(int newMonitorHz, int newTargetFps, bool forceSpinPacer);
     void handleKeyActivationDone(Command& cmd);
     void handleInstallOta();
     void handleRelaunchVanilla();
@@ -214,6 +222,11 @@ private:
     std::atomic<bool> keyThreadRunning_{ false };
     std::atomic<bool> geoThreadRunning_{ false };
     std::atomic<bool> windowVisible_{ true };
+    struct LifetimeGuard {
+        std::mutex mu;
+        bool alive = true;
+    };
+    std::shared_ptr<LifetimeGuard> lifetime_ = std::make_shared<LifetimeGuard>();
     HANDLE cancelWaitEvent_ = NULL;
     std::thread worker_;
 
@@ -236,10 +249,12 @@ private:
     bool queuedEarlyTrayLaunch_ = false;
     bool queuedEarlyFromTray_ = false;
     TrialWatchdogController trialWatchdog_;
+    PaidLeaseWatchdogController paidWatchdog_;
     uint64_t lastPidPollMs_ = 0;
     uint64_t lastInstallScanMs_ = 0;
     uint64_t lastProcCheckMs_ = 0;
     uint64_t lastPrioGuardMs_ = 0;
+    uint64_t lastDisplayPollMs_ = 0;
     uint64_t lastTrialTickMs_ = 0;
 };
 

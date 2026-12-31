@@ -71,6 +71,7 @@ struct PatchSitesX86 {
     uint32_t rWin10 = 0;
     uint32_t updRoundfLen = 48;
     uint32_t rUpdRoundf = 0;
+    uint32_t rUpdRotRoundf = 0;
     uint32_t rUpdSnap1 = 0;
     uint32_t rUpdSnap2 = 0;
     uint32_t rUpdSnap3 = 0;
@@ -154,6 +155,14 @@ PatchSitesX86 ResolvePatchSitesX86(HANDLE hp, uintptr_t base, const std::vector<
         s.rUpdRoundf = ScanAob(txt.data(), txt.size(), txtRva,
             "F3 0F 10 45 08 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? F3 0F 10 2D ?? ?? ?? ?? 0F 57 ?? F3 0F 59", 5);
         if (s.rUpdRoundf) s.updRoundfLen = 54;
+    }
+    // BattleCamera::UpdateRotation also quantizes avgDt via roundf(avgDt * 100.0f) / 100.0f;
+    // above 200 FPS (dt < 5 ms) roundf returns 0.0f, clamping camera rotation lerp to 0.01f (slow motion).
+    s.rUpdRotRoundf = ScanAob(txt.data(), txt.size(), txtRva,
+        "F3 0F 10 45 0C ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 8B ?? 74 02 00 00 8B 00 80 78 0C 00 F3 0F 10 0D ?? ?? ?? ?? F3 0F 59 ?? 54 03 00 00", 5);
+    if (!s.rUpdRotRoundf) {
+        s.rUpdRotRoundf = ScanAob(txt.data(), txt.size(), txtRva,
+            "F3 0F 10 45 0C ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 8B ?? F3 0F 10 0D ?? ?? ?? ?? F3 0F 59 ?? 54 03 00 00", 5);
     }
     s.rUpdSnap1 = ScanAob(txt.data(), txt.size(), txtRva,
         "0F 28 ?? 73 03 0F 57 ?? F3 0F 10 35 ?? ?? ?? ?? 0F 2F ?? 72 ?? 0F 28 C4 EB ?? F3 0F 59 CD F3 0F 58 C1 EB ?? F3 0F 10 35 ?? ?? ?? ?? F3 0F 10 0D", 8);
@@ -504,6 +513,7 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     uint32_t rWin10 = s.rWin10;
     uint32_t updRoundfLen = s.updRoundfLen;
     uint32_t rUpdRoundf = s.rUpdRoundf;
+    uint32_t rUpdRotRoundf = s.rUpdRotRoundf;
     uint32_t rUpdSnap1 = s.rUpdSnap1;
     uint32_t rUpdSnap2 = s.rUpdSnap2;
     uint32_t rUpdSnap3 = s.rUpdSnap3;
@@ -528,6 +538,7 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     if (rSetFps) guardRanges.push_back({ base + rSetFps, 13 });
     if (rWin10) guardRanges.push_back({ base + rWin10, 3 });
     if (rUpdRoundf) guardRanges.push_back({ base + rUpdRoundf, updRoundfLen });
+    if (rUpdRotRoundf) guardRanges.push_back({ base + rUpdRotRoundf, 48 });
     if (rSilAddDedup) guardRanges.push_back({ base + rSilAddDedup, 17 });
     if (rPrecacheCamo1) guardRanges.push_back({ base + rPrecacheCamo1, 5 });
     if (rPrecacheCamo2) guardRanges.push_back({ base + rPrecacheCamo2, 5 });
@@ -536,6 +547,13 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         ++report.failCount;
         return false;
     }
+    // Fail-safe guard: BattleCamera::UpdateRotation quantizes roundf(avgDt * 100.0f) / 100.0f to 0.0f
+    // at >= 200 FPS unless rUpdRotRoundf is patched. If a future game update ever misses rUpdRotRoundf,
+    // clamp cleanly to 195 FPS rather than letting camera yaw/pitch collapse into slow motion.
+    if (!rUpdRotRoundf && targetFps > 195u) {
+        targetFps = 195u;
+    }
+    report.appliedTargetFps = targetFps;
     uint8_t fpsB[4];
     memcpy(fpsB, &targetFps, 4);
 
@@ -557,7 +575,9 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     if (rLoopB && iat.pQpcRva && iat.pSleepRva) {
         LARGE_INTEGER qf{};
         QueryPerformanceFrequency(&qf);
-        uint64_t ticks = static_cast<uint64_t>(qf.QuadPart) / targetFps;
+        uint64_t qpcFreq = (qf.QuadPart > 0) ? static_cast<uint64_t>(qf.QuadPart) : 10000000ULL;
+        uint64_t ticks = ComputePacerTicksPerFrame(qpcFreq, targetFps);
+        uint64_t spinMargin = ComputeAdaptiveSpinMarginTicks(qpcFreq, targetFps);
 
         if (rPresentBuf) {
             uint8_t pb[7]{};
@@ -625,7 +645,7 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         LARGE_INTEGER qn{};
         QueryPerformanceCounter(&qn);
         uint64_t initLeaseQpc = proof.computeInitialLeaseQpc(static_cast<uint64_t>(qn.QuadPart),
-                                                             static_cast<uint64_t>(qf.QuadPart));
+                                                             qpcFreq);
         bool forceSpin = (sess && sess->forceSpinPacer);
 
         if (existingCave) {
@@ -646,6 +666,7 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
             SIZE_T bw = 0;
             WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x04), &targetFps, 4, &bw);
             WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x08), &ticks, 8, &bw);
+            WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x10), &spinMargin, 8, &bw);
             WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x1C), &zeroExp, 4, &bw);
             WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x50), &initLeaseQpc, 8, &bw);
             WriteProcessMemory(hp, reinterpret_cast<LPVOID>(existingCave + 0x80), &zeroSnap, 4, &bw);
@@ -695,7 +716,7 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
                 if (caveBase) VirtualFreeEx(hp, reinterpret_cast<LPVOID>(caveBase), 0, MEM_RELEASE);
                 ++report.failCount;
             } else {
-                Crm6TimerBindings tb = PrepareCrm6Timers(hp, targetPid, false, static_cast<uint64_t>(qf.QuadPart), forceSpin);
+                Crm6TimerBindings tb = PrepareCrm6Timers(hp, targetPid, false, qpcFreq, forceSpin, targetFps);
                 auto closeRemoteTimer = [&]() {
                     if (tb.hTimerLoop) {
                         DuplicateHandle(hp, reinterpret_cast<HANDLE>(tb.hTimerLoop), NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
@@ -880,7 +901,33 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
         ++report.failCount;
     }
 
-    uint32_t trialSnapVa32 = (proof.isTrial() && activeCaveBase != 0 && activeCaveBase <= 0xFFFF0000ULL)
+    bool rfRotOk = true;
+    if (rUpdRotRoundf) {
+        rfRotOk = false;
+        uint8_t cur[48]{};
+        if (ReadMem(hp, base + rUpdRotRoundf, cur, sizeof(cur))) {
+            if (cur[0] == 0xC6 && cur[1] == 0x45 && cur[3] == 0x00 &&
+                cur[4] == 0xEB && cur[5] == 0x2A) {
+                ++report.okCount;
+                rfRotOk = true;
+            } else if (cur[0] == 0xF3 && cur[1] == 0x0F && cur[2] == 0x59 && cur[3] == 0x05 &&
+                       cur[8] == 0x51 && cur[9] == 0xC6 && cur[10] == 0x45 && cur[12] == 0x00 &&
+                       cur[37] == 0x83 && cur[38] == 0xC4 && cur[39] == 0x04 &&
+                       cur[40] == 0xF3 && cur[41] == 0x0F && cur[42] == 0x5E && cur[43] == 0x05) {
+                uint8_t r48[48];
+                memset(r48, 0x90, sizeof(r48));
+                memcpy(r48, cur + 9, 4); // preserve mov byte ptr [ebp-1], 0
+                r48[4] = 0xEB; r48[5] = 0x2A; // jmp +42 to +48, skipping roundf(avgDt*100)/100
+                rfRotOk = ApplyPatchLogged(hp, base, rUpdRotRoundf, r48, sizeof(r48), report, sess);
+            } else {
+                ++report.failCount;
+            }
+        } else {
+            ++report.failCount;
+        }
+    }
+
+    uint32_t trialSnapVa32 = (proof.hasActiveLease() && activeCaveBase != 0 && activeCaveBase <= 0xFFFF0000ULL)
         ? static_cast<uint32_t>(activeCaveBase + 0x80)
         : 0u;
     bool sn1Ok = FixSnapAbsX86(hp, base, rUpdSnap1, rdata, report, sess, trialSnapVa32);
@@ -890,7 +937,7 @@ bool ApplyPatchesX86(HANDLE hp, uintptr_t base, const std::vector<uint8_t>& txt,
     if (rUpdRotSnap2) {
         sn4Ok = sn4Ok && FixSnapAbsX86(hp, base, rUpdRotSnap2, rdata, report, sess, trialSnapVa32);
     }
-    report.aimOk = rbOk && raOk && rfOk && sn1Ok && sn2Ok && sn3Ok && sn4Ok;
+    report.aimOk = rbOk && raOk && rfOk && rfRotOk && sn1Ok && sn2Ok && sn3Ok && sn4Ok;
 
     // 5. Silhouette Spotting Hitch & Precache Camouflage Fixes
     bool svOk = false, saOk = false, stOk = false, c1Ok = false, c2Ok = false;

@@ -1,6 +1,7 @@
 pub mod d2d;
 pub mod ffi;
 pub mod layout;
+pub mod legal_docs;
 pub mod main_window;
 pub mod resources;
 pub mod strings;

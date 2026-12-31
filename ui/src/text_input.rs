@@ -1,7 +1,7 @@
 use crate::d2d::{Canvas, D2DFactories, pt2};
 use crate::layout::RectF;
 use crate::theme::ThemePalette;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
@@ -355,7 +355,12 @@ impl KeyTextInput {
             }
 
             if let Some(brush) = c.solid(color) {
-                let ox = c.snap(rect.x - scroll_x);
+                let placeholder_pad = if self.text.is_empty() && self.focused {
+                    3.0
+                } else {
+                    0.0
+                };
+                let ox = c.snap(rect.x + placeholder_pad - scroll_x);
                 let oy = c.snap(rect.y);
                 unsafe {
                     c.rt.DrawTextLayout(
@@ -418,13 +423,18 @@ pub fn write_clipboard_unicode_text(hwnd: HWND, text: &str) {
         if OpenClipboard(Some(hwnd)).is_err() {
             return;
         }
-        let _ = EmptyClipboard();
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-            let ptr = GlobalLock(hmem) as *mut u16;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_UNICODETEXT_FMT, Some(HANDLE(hmem.0)));
+        if EmptyClipboard().is_ok() {
+            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+                let ptr = GlobalLock(hmem) as *mut u16;
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                    let _ = GlobalUnlock(hmem);
+                    if SetClipboardData(CF_UNICODETEXT_FMT, Some(HANDLE(hmem.0))).is_err() {
+                        let _ = GlobalFree(Some(hmem));
+                    }
+                } else {
+                    let _ = GlobalFree(Some(hmem));
+                }
             }
         }
         let _ = CloseClipboard();

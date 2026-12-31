@@ -182,7 +182,7 @@ int RunLegacyCliMode(int argc, char* argv[]) {
 
     SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
     ConPrint("============================================================================\n");
-    ConPrint("                         CR1M Pro Mod v2.7 (Classic CMD)\n");
+    ConPrint("                         CR1M Pro Mod v2.8.1 (Classic CMD)\n");
     ConPrint(TR(" This modification is delivered by CR1M, and I hope you enjoy your experience.\n",
                 "   \xD0\x9C\xD0\xBE\xD0\xB4\xD0\xB8\xD1\x84\xD0\xB8\xD0\xBA\xD0\xB0\xD1\x86\xD0\xB8\xD1\x8F \xD0\xBF\xD1\x80\xD0\xB5\xD0\xB4\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB0 CR1M \xE2\x80\x94 \xD0\xBF\xD1\x80\xD0\xB8\xD1\x8F\xD1\x82\xD0\xBD\xD0\xBE\xD0\xB9 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x8B \xD0\xB8 \xD0\xBF\xD0\xBB\xD0\xB0\xD0\xB2\xD0\xBD\xD0\xBE\xD0\xB3\xD0\xBE \xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB\xD0\xB8\xD0\xBA\xD0\xB0.\n"));
     ConPrint("============================================================================\n\n");
@@ -224,8 +224,8 @@ int RunLegacyCliMode(int argc, char* argv[]) {
         os << TR("        -> Display Refresh    : ",
                  "        -> \xD0\xA7\xD0\xB0\xD1\x81\xD1\x82\xD0\xBE\xD1\x82\xD0\xB0 \xD1\x8D\xD0\xBA\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB0     : ")
            << monitorHz << TR(" Hz -> Target ", " \xD0\x93\xD1\x86 -> \xD0\xA6\xD0\xB5\xD0\xBB\xD1\x8C ")
-           << targetFps << TR(" FPS (Safe Ceiling <=154)\n",
-                              " FPS (\xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 <=154)\n");
+           << targetFps << TR(" FPS (Smooth VRR Cap, <=225)\n",
+                              " FPS (VRR \xD0\xBF\xD0\xBE\xD1\x80\xD0\xBE\xD0\xB3, <=225)\n");
         ConPrint(os.str());
     }
 
@@ -307,7 +307,51 @@ int RunLegacyCliMode(int argc, char* argv[]) {
             ConPrint(TR("  [!] No supported World of Tanks Blitz client detected.\n",
                         "  [!] \xD0\x9A\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82 World of Tanks Blitz \xD0\xBD\xD0\xB5 \xD0\xBD\xD0\xB0\xD0\xB9\xD0\xB4\xD0\xB5\xD0\xBD.\n"));
             SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
-        } else if (forceRelaunchSelected) {
+            lastExitCode = 1;
+            break;
+        }
+
+        struct PendingPaidSessionGuard {
+            AuthSession* auth = nullptr;
+            bool armed = false;
+            ~PendingPaidSessionGuard() {
+                if (armed && auth && !auth->paidSessionId.empty() && !auth->paidNextNonce.empty()) {
+                    EndOnlineSession(auth->identity, auth->licenseKey,
+                                     auth->paidSessionId, auth->paidNextNonce,
+                                     &GetWatchdogHttpClient(), 800, 1000);
+                    auth->paidSessionId.clear();
+                    auth->paidNextNonce.clear();
+                }
+            }
+        } pendingPaidGuard{ &auth, false };
+
+        if (auth.licensed) {
+            if (!auth.identity.isValid()) {
+                LoadOrCreateInstallIdentity(auth.identity);
+                auth.installId = auth.identity.installId;
+            }
+            OnlineLeaseResponse startLease{};
+            std::optional<AuthProof> startProof;
+            ActivateStatus startSt = StartOnlineSession(
+                auth.identity, auth.licenseKey, startLease, startProof, &GetWatchdogHttpClient());
+            if (startSt != ActivateStatus::Ok || !startProof) {
+                PrintActivationError(startSt);
+                if (startSt == ActivateStatus::Revoked && startLease.signatureVerified) {
+                    DeleteLicenseReceiptAllSlots();
+                }
+                lastExitCode = 2;
+                break;
+            }
+            proof = std::move(startProof);
+            auth.paidSessionId = startLease.sessionId;
+            auth.paidNextNonce = startLease.nextNonce;
+            auth.paidSeatEpoch = startLease.seatEpoch;
+            auth.paidLeaseTtlSec = startLease.ttlSec;
+            auth.paidHeartbeatSec = startLease.heartbeatSec;
+            pendingPaidGuard.armed = true;
+        }
+
+        if (forceRelaunchSelected) {
             HANDLE dummyH = NULL;
             ignorePid = relaunchOldPid;
             if (TerminateAndRelaunchClient(selectedStore, relaunchOldPid, dummyH, inv,
@@ -570,10 +614,16 @@ int RunLegacyCliMode(int argc, char* argv[]) {
                 iat = ResolveKernel32Iat(hProc, baseAddr, is64, impRva, impSz);
             }
 
+            monitorHz = DetectProcessMonitorHz(pid, monitorHz);
+            targetFps = ComputeSafeTargetFps(cfg, monitorHz);
+
             const RdataSlice* rdataPtr = rdata.bytes.empty() ? nullptr : &rdata;
             allOk = is64
                 ? ApplyPatchesX64(hProc, baseAddr, txtBuf, textRva, iat, static_cast<uint32_t>(targetFps), report, *proof, &sess, rdataPtr, &LoadOrFetchSignedSigManifest)
                 : ApplyPatchesX86(hProc, baseAddr, txtBuf, textRva, iat, static_cast<uint32_t>(targetFps), report, *proof, &sess, rdataPtr, &LoadOrFetchSignedSigManifest);
+            if (report.appliedTargetFps >= static_cast<uint32_t>(kMinTargetFps)) {
+                targetFps = static_cast<int>(report.appliedTargetFps);
+            }
 
             if (auth.trialActive) ArmTrialCloseRevert(&sess, &auth, &(*proof));
             activePlan = ResolveDisplayPipelinePolicy(
@@ -625,7 +675,38 @@ int RunLegacyCliMode(int argc, char* argv[]) {
             return 0;
         }
 
-        if (nonInteractive || (auth.trialActive && (!trialGuardAborted || trialBudgetAborted))) {
+        if (auth.trialActive && (!trialGuardAborted || trialBudgetAborted)) {
+            if (hProc) { CloseHandle(hProc); hProc = NULL; }
+            break;
+        }
+
+        bool hasLiveProc = (hProc != NULL && !trialGuardAborted && WaitForSingleObject(hProc, 0) == WAIT_TIMEOUT);
+        PaidLeaseWatchdogController paidWd;
+        if (hasLiveProc && auth.licensed) {
+            pendingPaidGuard.armed = false;
+            paidWd.start(&auth, &sess, &(*proof), static_cast<uint32_t>(targetFps));
+        }
+
+        if (nonInteractive) {
+            if (hasLiveProc && auth.licensed) {
+                uint64_t lastPrioMs = GetTickCount64();
+                while (WaitForSingleObject(hProc, 0) == WAIT_TIMEOUT) {
+                    PaidLeaseTickResult pr = paidWd.tick();
+                    if (pr.gameExited) break;
+                    if (pr.superseded || pr.transfersLocked || pr.revoked || pr.offlineExpired) {
+                        paidWd.stopAndRevert(false, false);
+                        if (pr.revoked) DeleteLicenseReceiptAllSlots();
+                        break;
+                    }
+                    uint64_t nowMs = GetTickCount64();
+                    if (nowMs - lastPrioMs >= 5000ULL) {
+                        lastPrioMs = nowMs;
+                        if (GetPriorityClass(hProc) != HIGH_PRIORITY_CLASS) SetPriorityClass(hProc, HIGH_PRIORITY_CLASS);
+                    }
+                    Sleep(250);
+                }
+                paidWd.stopAndRevert(false, true);
+            }
             if (hProc) { CloseHandle(hProc); hProc = NULL; }
             break;
         }
@@ -633,17 +714,56 @@ int RunLegacyCliMode(int argc, char* argv[]) {
         SignedReleaseManifest otaRel{};
         bool otaAvailable = TryConsumeVerifiedOtaUpdate(otaRel, 0u);
         ClientInventory latestInv = DiscoverClients();
-        bool hasLiveProc = (hProc != NULL && !trialGuardAborted && WaitForSingleObject(hProc, 0) == WAIT_TIMEOUT);
         bool showToggleF = hasLiveProc && activePlan.showInteractivePipelineToggle;
         std::atomic<bool> stopPrioGuard{false};
-        struct PrioGuardCtx { HANDLE hp; std::atomic<bool>* stop; } pgCtx{ hProc, &stopPrioGuard };
+        std::atomic<bool> gameExitedBg{false};
+        std::atomic<bool> leaseInterrupted{false};
+        struct PrioGuardCtx {
+            HANDLE hp;
+            std::atomic<bool>* stop;
+            PaidLeaseWatchdogController* paidWd;
+            std::atomic<bool>* leaseInterrupted;
+            std::atomic<bool>* gameExitedBg;
+        } pgCtx{ hProc, &stopPrioGuard, &paidWd, &leaseInterrupted, &gameExitedBg };
         HANDLE hGuardThread = NULL;
         if (hasLiveProc) {
             hGuardThread = CreateThread(NULL, 0, [](LPVOID p) -> DWORD {
                 auto* ctx = static_cast<PrioGuardCtx*>(p);
+                uint64_t lastPrioMs = GetTickCount64();
                 while (!ctx->stop->load()) {
-                    if (!ctx->hp || WaitForSingleObject(ctx->hp, 0) != WAIT_TIMEOUT) break;
-                    if (GetPriorityClass(ctx->hp) != HIGH_PRIORITY_CLASS) SetPriorityClass(ctx->hp, HIGH_PRIORITY_CLASS);
+                    if (!ctx->hp || WaitForSingleObject(ctx->hp, 0) != WAIT_TIMEOUT) {
+                        ctx->gameExitedBg->store(true);
+                        break;
+                    }
+                    if (ctx->paidWd && ctx->paidWd->isActive()) {
+                        PaidLeaseTickResult pr = ctx->paidWd->tick();
+                        if (pr.gameExited) {
+                            ctx->gameExitedBg->store(true);
+                            break;
+                        }
+                        if (pr.superseded || pr.transfersLocked || pr.revoked || pr.offlineExpired) {
+                            ctx->paidWd->stopAndRevert(false, false);
+                            if (pr.revoked) DeleteLicenseReceiptAllSlots();
+                            ctx->leaseInterrupted->store(true);
+                            SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+                            if (pr.superseded) {
+                                ConPrint("\n  [!] License moved to another PC. Blitz reverted safely to 60 FPS.\n");
+                            } else if (pr.transfersLocked) {
+                                ConPrint("\n  [!] Transfers locked on this key (support@cr1m.net). Blitz reverted safely to 60 FPS.\n");
+                            } else if (pr.revoked) {
+                                ConPrint("\n  [X] License key revoked. Blitz reverted safely to 60 FPS.\n");
+                            } else {
+                                ConPrint("\n  [!] Lost cr1m.net connection; Blitz reverted safely to 60 FPS.\n");
+                            }
+                            SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+                            break;
+                        }
+                    }
+                    uint64_t nowMs = GetTickCount64();
+                    if (nowMs - lastPrioMs >= 5000ULL) {
+                        lastPrioMs = nowMs;
+                        if (GetPriorityClass(ctx->hp) != HIGH_PRIORITY_CLASS) SetPriorityClass(ctx->hp, HIGH_PRIORITY_CLASS);
+                    }
                     for (int k = 0; k < 10 && !ctx->stop->load(); ++k) Sleep(100);
                 }
                 return 0;
@@ -651,25 +771,64 @@ int RunLegacyCliMode(int argc, char* argv[]) {
         }
 
         bool wantExit = false;
+        HANDLE hStdIn = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD conMode = 0;
+        bool isRealConsoleIn = (hStdIn && hStdIn != INVALID_HANDLE_VALUE && GetConsoleMode(hStdIn, &conMode) != 0);
+
         while (true) {
-            ConPrint(TR("  ENTER = close | M / S / W = switch client | G = Modern UI",
-                        "  ENTER = \xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4 | M / S / W = \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82 | G = \xD0\xA1\xD0\xBE\xD0\xB2\xD1\x80\xD0\xB5\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xBD\xD1\x8B\xD0\xB9 UI"));
+            if (gameExitedBg.load() || leaseInterrupted.load()) {
+                wantExit = true;
+                break;
+            }
+            ConPrint(TR("  ENTER / Q = revert & close | M / S / W = switch client | G = Modern UI",
+                        "  ENTER / Q = \xD0\xB7\xD0\xB0\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82\xD1\x8C | M / S / W = \xD0\xBA\xD0\xBB\xD0\xB8\xD0\xB5\xD0\xBD\xD1\x82 | G = \xD0\xA1\xD0\xBE\xD0\xB2\xD1\x80\xD0\xB5\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xBD\xD1\x8B\xD0\xB9 UI"));
             if (otaAvailable) ConPrint(" | U = update");
             if (showToggleF) ConPrint(" | F = DX11");
             ConPrint(": ");
 
             std::string cmd;
-            if (!std::getline(std::cin, cmd)) { wantExit = true; break; }
+            if (isRealConsoleIn && hasLiveProc) {
+                bool gotLine = false;
+                while (!gotLine) {
+                    if (gameExitedBg.load() || leaseInterrupted.load()) {
+                        wantExit = true;
+                        break;
+                    }
+                    DWORD numEv = 0;
+                    if (GetNumberOfConsoleInputEvents(hStdIn, &numEv) && numEv > 0) {
+                        INPUT_RECORD ir{};
+                        DWORD readEv = 0;
+                        if (PeekConsoleInputW(hStdIn, &ir, 1, &readEv) && readEv > 0) {
+                            bool isRealCharKey = (ir.EventType == KEY_EVENT &&
+                                                  ir.Event.KeyEvent.bKeyDown &&
+                                                  ir.Event.KeyEvent.uChar.UnicodeChar != 0);
+                            if (isRealCharKey) {
+                                if (!std::getline(std::cin, cmd)) { wantExit = true; break; }
+                                gotLine = true;
+                                break;
+                            } else {
+                                ReadConsoleInputW(hStdIn, &ir, 1, &readEv);
+                            }
+                        }
+                    }
+                    Sleep(150);
+                }
+                if (wantExit) break;
+            } else {
+                if (!std::getline(std::cin, cmd)) { wantExit = true; break; }
+            }
             std::string t = Trim(cmd);
             if (t.empty()) { wantExit = true; break; }
             std::string u = ToUpperAscii(t);
+            if (u[0] == 'Q') { wantExit = true; break; }
 
             bool pickG = (u[0] == 'G' || t.find("\xD0\x9F") == 0 || t.find("\xD0\xBF") == 0);
             if (pickG) {
                 cfg.classicConsoleMode = false;
                 SaveUserPrefs(cfg);
                 stopPrioGuard.store(true);
-                if (hGuardThread) { WaitForSingleObject(hGuardThread, 1500); CloseHandle(hGuardThread); hGuardThread = NULL; }
+                if (hGuardThread) { WaitForSingleObject(hGuardThread, INFINITE); CloseHandle(hGuardThread); hGuardThread = NULL; }
+                paidWd.stopAndRevert(false, true);
                 if (hProc) { CloseHandle(hProc); hProc = NULL; }
                 proof->revoke();
                 releaseSingleInstMutex();
@@ -679,9 +838,18 @@ int RunLegacyCliMode(int argc, char* argv[]) {
                 return 0;
             }
             if ((u[0] == 'U' || t.find("\xD0\x93") == 0 || t.find("\xD0\xB3") == 0) && otaAvailable) {
+                stopPrioGuard.store(true);
+                if (hGuardThread) { WaitForSingleObject(hGuardThread, INFINITE); CloseHandle(hGuardThread); hGuardThread = NULL; }
+                paidWd.stopAndRevert(false, true);
                 releaseSingleInstMutex();
-                if (PerformVerifiedOtaUpdate(otaRel, true)) { lastExitCode = 0; wantExit = true; break; }
-                continue;
+                if (PerformVerifiedOtaUpdate(otaRel, true)) {
+                    lastExitCode = 0;
+                    wantExit = true;
+                    break;
+                }
+                lastExitCode = 1;
+                wantExit = true;
+                break;
             }
             if (showToggleF && (u[0] == 'F' || t.find("\xD0\x90") == 0 || t.find("\xD0\xB0") == 0)) {
                 sessionPipelineOverride = (activePlan.effectivePipeline == PipelineMode::OsFlipUpgrade) ? "FLIP" : "OS_UPGRADE";
@@ -697,7 +865,8 @@ int RunLegacyCliMode(int argc, char* argv[]) {
         }
 
         stopPrioGuard.store(true);
-        if (hGuardThread) { WaitForSingleObject(hGuardThread, 1500); CloseHandle(hGuardThread); }
+        if (hGuardThread) { WaitForSingleObject(hGuardThread, INFINITE); CloseHandle(hGuardThread); }
+        paidWd.stopAndRevert(false, true);
         if (hProc) { CloseHandle(hProc); hProc = NULL; }
         if (wantExit) break;
     }

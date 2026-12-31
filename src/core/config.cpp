@@ -33,8 +33,11 @@ void ApplyKeyValue(ModConfig& cfg, const std::string& k, const std::string& v,
             cfg.targetFpsOverride = 0;
         } else {
             int val = std::atoi(v.c_str());
-            if (val >= 30) cfg.targetFpsOverride = std::min(val, 154);
+            if (val >= kMinTargetFps) cfg.targetFpsOverride = std::min(val, kMaxTargetFps);
         }
+    } else if (k == "SMOOTHVRRCAP" || k == "SMOOTH_VRR_CAP" || k == "VRRTHRESHOLD" || k == "VRR_THRESHOLD") {
+        // Smooth VRR ceiling is permanently enforced for tear free, zero slow-motion pacing
+        cfg.smoothVrrCap = true;
     } else if (k == "STORE" || k == "PREFERREDCLIENT" || k == "PREFERRED_CLIENT") {
         if (vu == "AUTO" || vu == "MSSTORE" || vu == "STEAM" || vu == "WGC") cfg.store = vu;
     } else if (k == "AUTOENABLEVRR" || k == "AUTO_VRR") {
@@ -65,6 +68,14 @@ void ApplyKeyValue(ModConfig& cfg, const std::string& k, const std::string& v,
         cfg.startWithWindows = ParseBoolToken(vu, cfg.startWithWindows);
     } else if (k == "CLASSICCONSOLE" || k == "CLASSIC_CONSOLE") {
         cfg.classicConsoleMode = ParseBoolToken(vu, cfg.classicConsoleMode);
+    } else if (k == "WINDOWWIDTH" || k == "WINDOW_WIDTH") {
+        int val = std::atoi(v.c_str());
+        if (val == 0 || (val >= 360 && val <= 7680)) cfg.windowWidth = val;
+    } else if (k == "WINDOWHEIGHT" || k == "WINDOW_HEIGHT") {
+        int val = std::atoi(v.c_str());
+        if (val == 0 || (val >= 440 && val <= 4320)) cfg.windowHeight = val;
+    } else if (k == "WINDOWMAXIMIZED" || k == "WINDOW_MAXIMIZED") {
+        cfg.windowMaximized = ParseBoolToken(vu, cfg.windowMaximized);
     } else if (k == "CONFIGTXTSHA256" && outConfigHash) {
         *outConfigHash = Trim(v);
     }
@@ -127,7 +138,8 @@ bool MirrorPortableConfigTxt(const std::wstring& path, const ModConfig& cfg, std
     if (!ReadFileUtf8W(path, orig)) return false;
 
     std::unordered_map<std::string, std::string> updates = {
-        { "TARGETFPS",       cfg.targetFpsOverride >= 30 ? std::to_string(cfg.targetFpsOverride) : "AUTO" },
+        { "TARGETFPS",       cfg.targetFpsOverride >= kMinTargetFps ? std::to_string(std::min(cfg.targetFpsOverride, kMaxTargetFps)) : "AUTO" },
+        { "SMOOTHVRRCAP",    "YES" },
         { "STORE",           cfg.store },
         { "AUTOENABLEVRR",   cfg.autoVrr },
         { "LANGUAGE",        cfg.language },
@@ -152,6 +164,7 @@ bool MirrorPortableConfigTxt(const std::wstring& path, const ModConfig& cfg, std
             std::string rawKey = Trim(stripped.substr(0, eq));
             std::string ku = ToUpperAscii(rawKey);
             if (ku == "TARGET_FPS") ku = "TARGETFPS";
+            else if (ku == "SMOOTH_VRR_CAP" || ku == "VRRTHRESHOLD" || ku == "VRR_THRESHOLD") ku = "SMOOTHVRRCAP";
             else if (ku == "AUTO_VRR") ku = "AUTOENABLEVRR";
             else if (ku == "LANG") ku = "LANGUAGE";
             else if (ku == "DISPLAY_PIPELINE") ku = "DISPLAYPIPELINE";
@@ -255,7 +268,7 @@ ModConfig LoadEffectiveConfig(const std::string& exeDirOverride,
     // If user manually edited portable config.txt since last GUI save, adopt non-stock overrides
     // without letting a fresh stock ZIP config.txt reset saved UI preferences.
     if (hasPrefs && hasPortable && !portableHash.empty() && portableHash != savedPortableHash) {
-        if (portableCfg.targetFpsOverride >= 30) result.targetFpsOverride = portableCfg.targetFpsOverride;
+        if (portableCfg.targetFpsOverride >= kMinTargetFps) result.targetFpsOverride = portableCfg.targetFpsOverride;
         if (portableCfg.store != "AUTO") result.store = portableCfg.store;
         if (portableCfg.autoVrr != "ASK") result.autoVrr = portableCfg.autoVrr;
         if (portableCfg.language != "AUTO") result.language = portableCfg.language;
@@ -296,9 +309,10 @@ bool SaveUserPrefs(const ModConfig& cfg,
     }
 
     std::ostringstream oss;
-    oss << "# CR1M Pro Mod v2.7 UI Preferences (auto saved)\n";
+    oss << "# CR1M Pro Mod v2.8 UI Preferences (auto saved)\n";
     oss << "PreferredClient=" << cfg.store << "\n";
-    oss << "TargetFPS=" << (cfg.targetFpsOverride >= 30 ? std::to_string(cfg.targetFpsOverride) : std::string("AUTO")) << "\n";
+    oss << "TargetFPS=" << (cfg.targetFpsOverride >= kMinTargetFps ? std::to_string(std::min(cfg.targetFpsOverride, kMaxTargetFps)) : std::string("AUTO")) << "\n";
+    oss << "SmoothVrrCap=1\n";
     oss << "AutoEnableVRR=" << cfg.autoVrr << "\n";
     oss << "Language=" << cfg.language << "\n";
     oss << "DisplayPipeline=" << cfg.displayPipeline << "\n";
@@ -312,6 +326,13 @@ bool SaveUserPrefs(const ModConfig& cfg,
     oss << "MinimizeOnClose=" << (cfg.minimizeOnClose ? "1" : "0") << "\n";
     oss << "StartWithWindows=" << (cfg.startWithWindows ? "1" : "0") << "\n";
     oss << "ClassicConsole=" << (cfg.classicConsoleMode ? "1" : "0") << "\n";
+    if (cfg.windowWidth > 0) {
+        oss << "WindowWidth=" << cfg.windowWidth << "\n";
+    }
+    if (cfg.windowHeight > 0) {
+        oss << "WindowHeight=" << cfg.windowHeight << "\n";
+    }
+    oss << "WindowMaximized=" << (cfg.windowMaximized ? "1" : "0") << "\n";
     if (!cfgTxtHash.empty()) {
         oss << "ConfigTxtSha256=" << cfgTxtHash << "\n";
     }
@@ -353,7 +374,35 @@ bool IsWindowsStartupEnabled(const std::wstring& startupDirOverride) {
     std::wstring lnk = GetStartupShortcutPathW(startupDirOverride);
     if (lnk.empty()) return false;
     DWORD attr = GetFileAttributesW(lnk.c_str());
-    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return false;
+
+    // For real Windows Startup folder checks (not unit test overrides), verify the shortcut target
+    // still exists on disk so a stale/deleted folder shortcut does not falsely display as ON.
+    if (startupDirOverride.empty()) {
+        HRESULT hrInit = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        bool needUninit = SUCCEEDED(hrInit);
+        bool targetValid = true;
+        IShellLinkW* psl = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                       IID_IShellLinkW, reinterpret_cast<void**>(&psl))) && psl) {
+            IPersistFile* ppf = nullptr;
+            if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&ppf))) && ppf) {
+                if (SUCCEEDED(ppf->Load(lnk.c_str(), STGM_READ))) {
+                    wchar_t targetBuf[MAX_PATH * 2]{};
+                    if (SUCCEEDED(psl->GetPath(targetBuf, static_cast<int>(sizeof(targetBuf) / sizeof(targetBuf[0])),
+                                               nullptr, SLGP_RAWPATH)) && targetBuf[0] != L'\0') {
+                        DWORD tAttr = GetFileAttributesW(targetBuf);
+                        targetValid = (tAttr != INVALID_FILE_ATTRIBUTES && !(tAttr & FILE_ATTRIBUTE_DIRECTORY));
+                    }
+                }
+                ppf->Release();
+            }
+            psl->Release();
+        }
+        if (needUninit) CoUninitialize();
+        return targetValid;
+    }
+    return true;
 }
 
 bool SetWindowsStartupEnabled(bool enable,

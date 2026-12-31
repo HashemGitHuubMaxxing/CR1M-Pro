@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 pub const TRAY_ICON_UID: u32 = 0xC101;
-pub const TRAY_CLICK_DISAMBIG_MS: u32 = 220;
+pub const TRAY_CLICK_DISAMBIG_MS: u32 = 280;
 const NIN_KEYSELECT_MSG: u32 = 0x0401;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,11 +41,24 @@ pub struct TrayClickState {
 
 impl TrayClickState {
     pub fn on_tray_message(&mut self, msg: u32, anchor: (i32, i32)) -> TrayEvent {
+        self.on_tray_message_for_mode(msg, anchor, false)
+    }
+
+    pub fn on_tray_message_for_mode(
+        &mut self,
+        msg: u32,
+        anchor: (i32, i32),
+        instant_single_open: bool,
+    ) -> TrayEvent {
         match msg {
             WM_LBUTTONUP => {
                 if self.suppress_next_lbutton_up {
                     self.suppress_next_lbutton_up = false;
                     return TrayEvent::None;
+                }
+                if instant_single_open {
+                    self.pending_single = false;
+                    return TrayEvent::SingleLeftClick;
                 }
                 self.pending_single = true;
                 TrayEvent::ArmSingleClickTimer
@@ -339,6 +352,11 @@ mod tests {
                 anchor_x: 500,
                 anchor_y: 900
             }
+        );
+
+        assert_eq!(
+            st.on_tray_message_for_mode(WM_LBUTTONUP, (100, 100), true),
+            TrayEvent::SingleLeftClick
         );
     }
 }

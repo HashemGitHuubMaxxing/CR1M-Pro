@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "cr1m_pro"
-version = "2.7.0"
+version = "2.8.1"
 dependencies = [
  "serde",
  "serde_json",

@@ -31,17 +31,20 @@ const char* AppPhaseName(AppPhase p) {
 
 const char* AuthStateName(AuthProbeState s) {
     switch (s) {
-        case AuthProbeState::Licensed:          return "Licensed";
-        case AuthProbeState::TrialAvailable:    return "TrialAvailable";
-        case AuthProbeState::TrialExpired:      return "TrialExpired";
-        case AuthProbeState::TrialOffline:      return "TrialOffline";
-        case AuthProbeState::TrialRateLimited:  return "TrialRateLimited";
-        case AuthProbeState::TrialServerError:  return "TrialServerError";
-        case AuthProbeState::TrialIpLimit:      return "TrialIpLimit";
-        case AuthProbeState::TrialRevokedHw:    return "TrialRevokedHw";
-        case AuthProbeState::TrialSpoofBlocked: return "TrialSpoofBlocked";
-        case AuthProbeState::UpdateRequired:    return "UpdateRequired";
-        case AuthProbeState::LicenseRevoked:    return "LicenseRevoked";
+        case AuthProbeState::Licensed:            return "Licensed";
+        case AuthProbeState::PaidCooldown:        return "PaidCooldown";
+        case AuthProbeState::PaidTransfersLocked: return "PaidTransfersLocked";
+        case AuthProbeState::PaidOffline:         return "PaidOffline";
+        case AuthProbeState::TrialAvailable:      return "TrialAvailable";
+        case AuthProbeState::TrialExpired:        return "TrialExpired";
+        case AuthProbeState::TrialOffline:        return "TrialOffline";
+        case AuthProbeState::TrialRateLimited:    return "TrialRateLimited";
+        case AuthProbeState::TrialServerError:    return "TrialServerError";
+        case AuthProbeState::TrialIpLimit:        return "TrialIpLimit";
+        case AuthProbeState::TrialRevokedHw:      return "TrialRevokedHw";
+        case AuthProbeState::TrialSpoofBlocked:   return "TrialSpoofBlocked";
+        case AuthProbeState::UpdateRequired:      return "UpdateRequired";
+        case AuthProbeState::LicenseRevoked:      return "LicenseRevoked";
     }
     return "TrialOffline";
 }
@@ -87,7 +90,7 @@ const char* Pick6(UiLang lang,
     }
 }
 
-std::string ActivateErrorMessage(ActivateStatus st, UiLang lang) {
+std::string ActivateErrorMessage(ActivateStatus st, UiLang lang, uint64_t retryAfterSec = 0) {
     switch (st) {
         case ActivateStatus::InvalidFormat:
             return Pick6(lang,
@@ -105,14 +108,42 @@ std::string ActivateErrorMessage(ActivateStatus st, UiLang lang) {
                 "Lisans anahtarı bulunamadı. Yazımı kontrol edin.",
                 "لم يتم العثور على المفتاح. تحقق من الكتابة.",
                 "Nie znaleziono klucza. Sprawdź pisownię.");
+        case ActivateStatus::SwitchCooldown: {
+            std::string waitStr;
+            if (retryAfterSec > 0) {
+                uint64_t hrs = retryAfterSec / 3600ULL;
+                uint64_t mins = (retryAfterSec % 3600ULL + 59ULL) / 60ULL;
+                if (mins == 60ULL) { ++hrs; mins = 0; }
+                waitStr = (hrs > 0)
+                    ? (std::to_string(hrs) + "h " + std::to_string(mins) + "m")
+                    : (std::to_string(mins > 0 ? mins : 1ULL) + "m");
+            } else {
+                waitStr = "24h";
+            }
+            std::string en = "Key moved recently. Wait " + waitStr + " to switch PC (support@cr1m.net).";
+            std::string ru = "Ключ недавно перенесён. Пауза " + waitStr + " (support@cr1m.net).";
+            std::string fr = "Clé déplacée récemment. Patientez " + waitStr + " (support@cr1m.net).";
+            std::string tr = "Anahtar yakın zamanda taşındı. " + waitStr + " bekleyin (support@cr1m.net).";
+            std::string ar = "تم نقل المفتاح مؤخراً. انتظر " + waitStr + " (support@cr1m.net).";
+            std::string pl = "Klucz niedawno przeniesiony. Odczekaj " + waitStr + " (support@cr1m.net).";
+            return Pick6(lang, en.c_str(), ru.c_str(), fr.c_str(), tr.c_str(), ar.c_str(), pl.c_str());
+        }
+        case ActivateStatus::TransfersLocked:
+            return Pick6(lang,
+                "PC transfers locked for leak protection. Email support@cr1m.net.",
+                "Перенос на новый ПК временно закрыт (защита от утечки). Пишите: support@cr1m.net.",
+                "Transferts verrouillés (protection anti-fuite). Écrivez à support@cr1m.net.",
+                "Sızıntı koruması nedeniyle PC aktarımı kilitli. Yazın: support@cr1m.net.",
+                "تم قفل نقل الأجهزة للحماية من التسريب. راسل support@cr1m.net.",
+                "Przenoszenie na nowe PC zablokowane (ochrona). Napisz: support@cr1m.net.");
         case ActivateStatus::HwidMismatch:
             return Pick6(lang,
-                "Key already bound to another PC (support@cr1m.net).",
-                "Ключ уже привязан к другому ПК (support@cr1m.net).",
-                "Clé déjà liée à un autre PC (support@cr1m.net).",
-                "Anahtar başka bir bilgisayara bağlı (support@cr1m.net).",
-                "المفتاح مرتبط بجهاز آخر بالفعل (support@cr1m.net).",
-                "Klucz jest już przypisany do innego PC (support@cr1m.net).");
+                "Key currently active on another PC (support@cr1m.net).",
+                "Ключ сейчас активен на другом ПК (support@cr1m.net).",
+                "Clé actuellement active sur un autre PC (support@cr1m.net).",
+                "Anahtar başka bir bilgisayarda aktif (support@cr1m.net).",
+                "المفتاح نشط حالياً على جهاز آخر (support@cr1m.net).",
+                "Klucz jest aktywny na innym PC (support@cr1m.net).");
         case ActivateStatus::Revoked:
             return Pick6(lang,
                 "License key has been revoked (support@cr1m.net).",
@@ -216,12 +247,16 @@ std::string SerializeSnapshotJson(const UiSnapshot& s) {
       << "\"monitorHz\":" << s.monitorHz << ","
       << "\"targetFps\":" << s.targetFps << ","
       << "\"trialRemainingSec\":" << s.trialRemainingSec << ","
+      << "\"cooldownRetryAfterSec\":" << s.cooldownRetryAfterSec << ","
       << "\"maskedKey\":\"" << JsonEscape(s.maskedKey) << "\","
       << "\"gpuLabel\":\"" << JsonEscape(s.gpuLabel) << "\","
       << "\"pipelineLabel\":\"" << JsonEscape(s.pipelineLabel) << "\","
       << "\"vrrSupported\":" << (s.vrrSupported ? "true" : "false") << ","
       << "\"vrrNeedsFix\":" << (s.vrrNeedsFix ? "true" : "false") << ","
       << "\"vrrManualAppHint\":" << (s.vrrManualAppHint ? "true" : "false") << ","
+      << "\"winVrrEnabled\":" << (s.winVrrEnabled ? "true" : "false") << ","
+      << "\"vrrDriverOff\":" << (s.vrrDriverOff ? "true" : "false") << ","
+      << "\"gpuPanelVendor\":\"" << JsonEscape(s.gpuPanelVendor) << "\","
       << "\"showPipelineToggle\":" << (s.showPipelineToggle ? "true" : "false") << ","
       << "\"needsCleanRelaunch\":" << (s.needsCleanRelaunch ? "true" : "false") << ","
       << "\"otaReady\":" << (s.otaReady ? "true" : "false") << ","
@@ -232,6 +267,7 @@ std::string SerializeSnapshotJson(const UiSnapshot& s) {
       << "\"bannerText\":\"" << JsonEscape(s.bannerText) << "\","
       << "\"pendingSpooferKey\":\"" << JsonEscape(s.pendingSpooferKey) << "\","
       << "\"showWindowSeq\":" << s.showWindowSeq << ","
+      << "\"appliedPrefsSeq\":" << s.appliedPrefsSeq << ","
       << "\"blitzRunningVanilla\":" << (s.blitzRunningVanilla ? "true" : "false") << ","
       << "\"clients\":{"
         << "\"hasMs\":" << (s.inv.hasMs ? "true" : "false") << ","
@@ -243,6 +279,7 @@ std::string SerializeSnapshotJson(const UiSnapshot& s) {
       << "},"
       << "\"cfg\":{"
         << "\"targetFpsOverride\":" << s.cfg.targetFpsOverride << ","
+        << "\"smoothVrrCap\":" << (s.cfg.smoothVrrCap ? "true" : "false") << ","
         << "\"store\":\"" << JsonEscape(s.cfg.store) << "\","
         << "\"autoVrr\":\"" << JsonEscape(s.cfg.autoVrr) << "\","
         << "\"language\":\"" << JsonEscape(s.cfg.language) << "\","
@@ -254,7 +291,10 @@ std::string SerializeSnapshotJson(const UiSnapshot& s) {
         << "\"trayLeftClick\":\"" << JsonEscape(s.cfg.trayLeftClick) << "\","
         << "\"minimizeOnClose\":" << (s.cfg.minimizeOnClose ? "true" : "false") << ","
         << "\"startWithWindows\":" << (s.cfg.startWithWindows ? "true" : "false") << ","
-        << "\"classicConsoleMode\":" << (s.cfg.classicConsoleMode ? "true" : "false")
+        << "\"classicConsoleMode\":" << (s.cfg.classicConsoleMode ? "true" : "false") << ","
+        << "\"windowWidth\":" << s.cfg.windowWidth << ","
+        << "\"windowHeight\":" << s.cfg.windowHeight << ","
+        << "\"windowMaximized\":" << (s.cfg.windowMaximized ? "true" : "false")
       << "},"
       << "\"latestToast\":{"
         << "\"seq\":" << s.latestToast.seq << ","
@@ -273,6 +313,10 @@ AppController::~AppController() {
 void AppController::start(HWND notifyHwnd, UINT stateMsg, UINT otaExitMsg, UINT relaunchCmdMsg,
                           const StartupOptions& opts) {
     stopAndRevertSync();
+    lifetime_ = std::make_shared<LifetimeGuard>();
+    keyThreadRunning_.store(false, std::memory_order_release);
+    geoThreadRunning_.store(false, std::memory_order_release);
+    initialized_ = false;
     notifyHwnd_ = notifyHwnd;
     stateMsg_ = stateMsg;
     otaExitMsg_ = otaExitMsg;
@@ -308,6 +352,10 @@ void AppController::start(HWND notifyHwnd, UINT stateMsg, UINT otaExitMsg, UINT 
 }
 
 void AppController::stopAndRevertSync() {
+    {
+        std::lock_guard<std::mutex> lk(lifetime_->mu);
+        lifetime_->alive = false;
+    }
     stopRequested_.store(true, std::memory_order_release);
     if (cancelWaitEvent_) SetEvent(cancelWaitEvent_);
     queueCv_.notify_all();
@@ -378,7 +426,8 @@ void AppController::emitToast(const std::string& title, const std::string& subti
 
 void AppController::startAsyncGeoLookup() {
     if (geoThreadRunning_.exchange(true, std::memory_order_acq_rel)) return;
-    std::thread([this]() {
+    auto guard = lifetime_;
+    std::thread([this, guard]() {
         DWORD code = 0;
         std::string resp;
         std::string country;
@@ -393,6 +442,8 @@ void AppController::startAsyncGeoLookup() {
             }
             JsonExtractBoolField(resp, "vpn", serverVpn);
         }
+        std::lock_guard<std::mutex> lk(guard->mu);
+        if (!guard->alive) return;
         geoThreadRunning_.store(false, std::memory_order_release);
         if ((!country.empty() || serverVpn) && !stopRequested_.load(std::memory_order_acquire)) {
             Command c{};
@@ -439,17 +490,19 @@ void AppController::requestSubmitLicenseKey(const std::string& rawKey, bool conf
     }
     publishSnapshot(false);
 
-    HwidBundle hbCopy = auth_.hb;
-    if (hbCopy.coreId.empty()) hbCopy = ComputeHwidBundle();
-    std::thread([this, hbCopy, rawKey, confirmSpoofer]() {
+    auto guard = lifetime_;
+    std::thread([this, guard, rawKey, confirmSpoofer]() {
         AuthSession tmpAuth{};
-        tmpAuth.hb = hbCopy;
+        LoadOrCreateInstallIdentity(tmpAuth.identity);
+        tmpAuth.installId = tmpAuth.identity.installId;
         std::optional<AuthProof> newProof;
         ActivateStatus err = ActivateStatus::Ok;
         bool savedAny = true;
         UiActivateOutcome outcome = ActivateLicenseKeyFromUi(
-            hbCopy, rawKey, confirmSpoofer, tmpAuth, newProof, err, &savedAny);
+            tmpAuth.hb, rawKey, confirmSpoofer, tmpAuth, newProof, err, &savedAny);
 
+        std::lock_guard<std::mutex> lk(guard->mu);
+        if (!guard->alive) return;
         Command done{};
         done.type = CmdType::KeyActivationDone;
         done.strArg = NormalizeLicenseKeyPaste(rawKey);
@@ -463,10 +516,11 @@ void AppController::requestSubmitLicenseKey(const std::string& rawKey, bool conf
     }).detach();
 }
 
-void AppController::requestUpdatePrefs(const ModConfig& updated) {
+void AppController::requestUpdatePrefs(const ModConfig& updated, uint64_t prefsSeq) {
     Command c{};
     c.type = CmdType::ApplyPrefs;
     c.cfgArg = updated;
+    c.seqArg = prefsSeq;
     enqueue(std::move(c));
 }
 
@@ -515,8 +569,11 @@ void AppController::requestRefreshHardwareAndClients() {
 void AppController::refreshDisplaySummaryLocked(UiSnapshot& s) {
     s.gpuLabel = FormatShortRenderGpuName(vrr_);
     s.vrrSupported = vrr_.primaryVrrHardwareSupported;
-    s.vrrNeedsFix = vrr_.needsPrompt && (s.cfg.autoVrr != "NO");
+    s.vrrNeedsFix = vrr_.needsPrompt;
     s.vrrManualAppHint = vrr_.manualControlPanelNeeded;
+    s.winVrrEnabled = vrr_.winVrrRegEnabled;
+    s.vrrDriverOff = IsDriverVrrOff(vrr_);
+    s.gpuPanelVendor = GetGpuPanelVendorLabel(vrr_);
     s.showPipelineToggle = activePlan_.showInteractivePipelineToggle;
     s.pipelineLabel = (activePlan_.effectivePipeline == PipelineMode::OsFlipUpgrade)
         ? "OS Flip" : "DX11 Flip";
@@ -527,6 +584,17 @@ void AppController::cleanupActiveSessionOnWorker(bool revertTrial, bool forceExp
         if (revertTrial) {
             trialWatchdog_.stopAndRevert(false, forceExpired);
         }
+    }
+    if (paidWatchdog_.isActive()) {
+        paidWatchdog_.stopAndRevert(false, true);
+        auth_.paidSessionId.clear();
+        auth_.paidNextNonce.clear();
+    } else if (!auth_.paidSessionId.empty() && !auth_.paidNextNonce.empty() && auth_.identity.isValid()) {
+        EndOnlineSession(auth_.identity, auth_.licenseKey,
+                         auth_.paidSessionId, auth_.paidNextNonce,
+                         &GetWatchdogHttpClient(), 800, 1000);
+        auth_.paidSessionId.clear();
+        auth_.paidNextNonce.clear();
     }
     DisarmTrialCloseRevert();
     if (sess_.hProc) {
@@ -599,7 +667,8 @@ void AppController::handleInit() {
         snap_.monitorHz = monHz;
         snap_.targetFps = tgtFps;
         snap_.trialRemainingSec = pr.trialRemainingSec;
-        snap_.maskedKey = auth_.licensed ? MaskLicenseKeyForDisplay(auth_.licenseKey) : "";
+        snap_.cooldownRetryAfterSec = pr.cooldownRetryAfterSec;
+        snap_.maskedKey = (auth_.licensed || auth_.hasSavedPaidKey) ? MaskLicenseKeyForDisplay(auth_.licenseKey) : "";
         snap_.otaReady = otaReady;
         snap_.otaVersion = otaVer;
         snap_.blitzRunningVanilla = (inv.pidMs || inv.pidSteam || inv.pidWgc);
@@ -624,10 +693,10 @@ void AppController::handleInit() {
         } else if (pr.storageSaveBlockedWarning) {
             snap_.bannerKind = BannerKind::Warning;
             snap_.bannerText = Pick6(lang,
-                "Windows security blocked saving offline license.key.",
+                "Windows security blocked saving license.key.",
                 "Defender заблокировал сохранение license.key.",
                 "Sécurité Windows a bloqué l'enregistrement de license.key.",
-                "Windows güvenliği çevrimdışı license.key kaydını engelledi.",
+                "Windows güvenliği license.key kaydını engelledi.",
                 "منع أمان Windows حفظ ملف الترخيص license.key.",
                 "Zabezpieczenia Windows zablokowały zapis license.key.");
         } else if (IsRunningFromTempZipW()) {
@@ -639,15 +708,6 @@ void AppController::handleInit() {
                 "Ayarların kaydedilmesi için CR1M Pro.zip dosyasını çıkarın.",
                 "فك ضغط CR1M Pro.zip في مجلد عادي لحفظ الإعدادات.",
                 "Wypakuj CR1M Pro.zip do zwykłego folderu.");
-        } else if (curCfg.autoVrr == "ASK" && vrr_.needsPrompt && snap_.phase == AppPhase::Ready) {
-            snap_.bannerKind = BannerKind::VrrFixPrompt;
-            snap_.bannerText = Pick6(lang,
-                "Display supports VRR. Enable VRR / FreeSync?",
-                "Экран поддерживает VRR. Включить VRR / FreeSync?",
-                "Écran compatible VRR. Activer VRR / FreeSync ?",
-                "Ekran VRR destekliyor. VRR / FreeSync açılsın mı?",
-                "الشاشة تدعم VRR. هل تريد تفعيل VRR / FreeSync؟",
-                "Ekran obsługuje VRR. Włączyć VRR / FreeSync?");
         }
     }
 
@@ -746,11 +806,79 @@ void AppController::handleLaunchOrSwitch(const std::string& store, bool forceRel
         cleanupActiveSessionOnWorker(auth_.trialActive, false);
     }
 
+    struct PendingPaidSessionGuard {
+        AuthSession* auth = nullptr;
+        bool armed = false;
+        ~PendingPaidSessionGuard() {
+            if (armed && auth && !auth->paidSessionId.empty() && !auth->paidNextNonce.empty()) {
+                EndOnlineSession(auth->identity, auth->licenseKey,
+                                 auth->paidSessionId, auth->paidNextNonce,
+                                 &GetWatchdogHttpClient(), 800, 1000);
+                auth->paidSessionId.clear();
+                auth->paidNextNonce.clear();
+            }
+        }
+    } pendingPaidGuard{ &auth_, false };
+
+    // Fail-fast online seat session acquisition for paid licenses BEFORE launching Blitz!
+    if (auth_.licensed) {
+        if (!auth_.identity.isValid()) {
+            LoadOrCreateInstallIdentity(auth_.identity);
+            auth_.installId = auth_.identity.installId;
+        }
+        OnlineLeaseResponse startLease{};
+        std::optional<AuthProof> startProof;
+        ActivateStatus startSt = StartOnlineSession(
+            auth_.identity, auth_.licenseKey, startLease, startProof, &GetWatchdogHttpClient());
+        if (startSt != ActivateStatus::Ok || !startProof) {
+            {
+                std::lock_guard<std::mutex> lk(snapMu_);
+                snap_.activeClient.clear();
+                snap_.cooldownRetryAfterSec = startLease.retryAfterSec;
+                if (startSt == ActivateStatus::Revoked && startLease.signatureVerified) {
+                    DeleteLicenseReceiptAllSlots();
+                    if (proof_) proof_->revoke();
+                    proof_.reset();
+                    auth_.licensed = false;
+                    auth_.hasSavedPaidKey = false;
+                    snap_.authState = AuthProbeState::LicenseRevoked;
+                    snap_.phase = AppPhase::AttentionRequired;
+                    snap_.maskedKey.clear();
+                } else if (startSt == ActivateStatus::SwitchCooldown) {
+                    snap_.authState = AuthProbeState::PaidCooldown;
+                    snap_.phase = AppPhase::AttentionRequired;
+                } else if (startSt == ActivateStatus::TransfersLocked) {
+                    snap_.authState = AuthProbeState::PaidTransfersLocked;
+                    snap_.phase = AppPhase::AttentionRequired;
+                } else {
+                    snap_.authState = AuthProbeState::PaidOffline;
+                    snap_.phase = AppPhase::AttentionRequired;
+                }
+                snap_.bannerKind = BannerKind::Error;
+                snap_.bannerText = ActivateErrorMessage(startSt, lang, startLease.retryAfterSec);
+            }
+            publishSnapshot(true);
+            return;
+        }
+        proof_ = std::move(startProof);
+        auth_.paidSessionId = startLease.sessionId;
+        auth_.paidNextNonce = startLease.nextNonce;
+        auth_.paidSeatEpoch = startLease.seatEpoch;
+        auth_.paidLeaseTtlSec = startLease.ttlSec;
+        auth_.paidHeartbeatSec = startLease.heartbeatSec;
+        auth_.cooldownRetryAfterSec = 0;
+        pendingPaidGuard.armed = true;
+    }
+
     if (cancelWaitEvent_) ResetEvent(cancelWaitEvent_);
 
     {
         std::lock_guard<std::mutex> lk(snapMu_);
         snap_.phase = AppPhase::Launching;
+        if (auth_.licensed) {
+            snap_.authState = AuthProbeState::Licensed;
+            snap_.cooldownRetryAfterSec = 0;
+        }
         snap_.activeClient = store;
         snap_.needsCleanRelaunch = false;
         snap_.keyErrorText.clear();
@@ -847,7 +975,7 @@ void AppController::handleLaunchOrSwitch(const std::string& store, bool forceRel
         }
     }
 
-    int monitorHz = DetectMaxMonitorHz();
+    int monitorHz = (pid != 0) ? DetectProcessMonitorHz(pid, DetectMaxMonitorHz()) : DetectMaxMonitorHz();
     int targetFps = ComputeSafeTargetFps(cfg, monitorHz);
     emitToast(
         std::string(Pick6(lang,
@@ -1150,6 +1278,10 @@ void AppController::handleLaunchOrSwitch(const std::string& store, bool forceRel
         makePolicyInput(exeSwapBefore, osFlipConfirmed, isAttachedRun, liveUmd, false));
     sess_.skipWin10Patch = activePlan_.skipWin10Patch;
 
+    // Refresh exact monitor Hz once Blitz window/process is live so multi-monitor setups match Blitz's actual screen
+    monitorHz = DetectProcessMonitorHz(pid, monitorHz);
+    targetFps = ComputeSafeTargetFps(cfg, monitorHz);
+
     PatchReport report{};
     const RdataSlice* rdataPtr = rdata_.bytes.empty() ? nullptr : &rdata_;
     bool allOk = is64
@@ -1157,6 +1289,9 @@ void AppController::handleLaunchOrSwitch(const std::string& store, bool forceRel
                           report, *proof_, &sess_, rdataPtr, &LoadOrFetchSignedSigManifest)
         : ApplyPatchesX86(hProc, baseAddr, txtBuf_, textRva, iat_, static_cast<uint32_t>(targetFps),
                           report, *proof_, &sess_, rdataPtr, &LoadOrFetchSignedSigManifest);
+    if (report.appliedTargetFps >= static_cast<uint32_t>(kMinTargetFps)) {
+        targetFps = static_cast<int>(report.appliedTargetFps);
+    }
 
     activePlan_ = ResolveDisplayPipelinePolicy(
         makePolicyInput(exeSwapBefore, osFlipConfirmed, isAttachedRun, liveUmd, sess_.legacyWin10Patched));
@@ -1190,6 +1325,9 @@ void AppController::handleLaunchOrSwitch(const std::string& store, bool forceRel
     activeStore_ = store;
     if (auth_.trialActive) {
         trialWatchdog_.start(&auth_, &sess_, &(*proof_), static_cast<uint32_t>(targetFps));
+    } else if (auth_.licensed) {
+        pendingPaidGuard.armed = false;
+        paidWatchdog_.start(&auth_, &sess_, &(*proof_), static_cast<uint32_t>(targetFps));
     }
 
     bool steamVanillaAttach = (store == "STEAM" && isAttachedRun && sess_.win10WasUnpatched && !activePlan_.needsCleanRelaunch);
@@ -1201,6 +1339,7 @@ void AppController::handleLaunchOrSwitch(const std::string& store, bool forceRel
     uint64_t nowMs = GetTickCount64();
     lastProcCheckMs_ = nowMs;
     lastPrioGuardMs_ = nowMs;
+    lastDisplayPollMs_ = nowMs;
 
     {
         std::lock_guard<std::mutex> lk(snapMu_);
@@ -1255,23 +1394,58 @@ void AppController::handleLaunchOrSwitch(const std::string& store, bool forceRel
         false);
 }
 
-void AppController::handleApplyPrefs(const ModConfig& updated) {
+void AppController::applyLiveTargetFpsUpdateOnWorker(int newMonitorHz, int newTargetFps, bool forceSpinPacer) {
+    if (!sess_.hProc || !proof_ || !proof_->isValid() || txtBuf_.empty() ||
+        WaitForSingleObject(sess_.hProc, 0) != WAIT_TIMEOUT) {
+        return;
+    }
+    sess_.forceSpinPacer = forceSpinPacer;
+    PatchReport rep{};
+    const RdataSlice* rdataPtr = rdata_.bytes.empty() ? nullptr : &rdata_;
+    if (sess_.is64) {
+        ApplyPatchesX64(sess_.hProc, sess_.baseAddr, txtBuf_, textRva_, iat_,
+                        static_cast<uint32_t>(newTargetFps), rep, *proof_, &sess_, rdataPtr, &LoadOrFetchSignedSigManifest);
+    } else {
+        ApplyPatchesX86(sess_.hProc, sess_.baseAddr, txtBuf_, textRva_, iat_,
+                        static_cast<uint32_t>(newTargetFps), rep, *proof_, &sess_, rdataPtr, &LoadOrFetchSignedSigManifest);
+    }
+    int effectiveFps = (rep.appliedTargetFps >= static_cast<uint32_t>(kMinTargetFps))
+        ? static_cast<int>(rep.appliedTargetFps) : newTargetFps;
+    if (trialWatchdog_.isActive()) trialWatchdog_.setTargetFps(static_cast<uint32_t>(effectiveFps));
+    if (paidWatchdog_.isActive()) paidWatchdog_.setTargetFps(static_cast<uint32_t>(effectiveFps));
+    {
+        std::lock_guard<std::mutex> lk(snapMu_);
+        snap_.monitorHz = newMonitorHz;
+        snap_.targetFps = effectiveFps;
+    }
+}
+
+void AppController::handleApplyPrefs(const ModConfig& updated, uint64_t prefsSeq) {
     UiSnapshot prev = getSnapshot();
     ModConfig next = updated;
     if (next.detectedCountry.empty()) next.detectedCountry = prev.cfg.detectedCountry;
 
     if (next.startWithWindows != prev.cfg.startWithWindows) {
         if (!SetWindowsStartupEnabled(next.startWithWindows)) {
+            bool inTemp = IsPathInTempDirW(GetCurrentExePathConfigW());
             next.startWithWindows = IsWindowsStartupEnabled();
             std::lock_guard<std::mutex> lk(snapMu_);
             snap_.bannerKind = BannerKind::Warning;
-            snap_.bannerText = Pick6(snap_.lang,
-                "Extract CR1M Pro out of Temp folder before enabling startup.",
-                "Распакуйте из Temp перед включением автозапуска.",
-                "Extrayez CR1M Pro du dossier Temp avant d'activer le démarrage.",
-                "Başlangıcı açmadan önce CR1M Pro'yu Temp klasöründen çıkarın.",
-                "انقل CR1M Pro خارج مجلد Temp قبل تفعيل التشغيل التلقائي.",
-                "Wypakuj CR1M Pro z folderu Temp przed włączeniem autostartu.");
+            snap_.bannerText = inTemp
+                ? Pick6(snap_.lang,
+                    "Extract CR1M Pro out of Temp folder before enabling startup.",
+                    "Распакуйте из Temp перед включением автозапуска.",
+                    "Extrayez CR1M Pro du dossier Temp avant d'activer le démarrage.",
+                    "Başlangıcı açmadan önce CR1M Pro'yu Temp klasöründen çıkarın.",
+                    "انقل CR1M Pro خارج مجلد Temp قبل تفعيل التشغيل التلقائي.",
+                    "Wypakuj CR1M Pro z folderu Temp przed włączeniem autostartu.")
+                : Pick6(snap_.lang,
+                    "Could not update Windows Startup shortcut (check permissions).",
+                    "Не удалось обновить ярлык автозапуска Windows.",
+                    "Impossible de modifier le raccourci de démarrage Windows.",
+                    "Windows Başlangıç kısayolu güncellenemedi (izinleri kontrol edin).",
+                    "تعذر تحديث اختصار بدء تشغيل Windows (تحقق من الأذونات).",
+                    "Nie można zaktualizować skrótu autostartu Windows.");
         }
     }
 
@@ -1289,26 +1463,21 @@ void AppController::handleApplyPrefs(const ModConfig& updated) {
     SaveUserPrefs(next);
 
     bool fpsOrPacerChanged = (next.targetFpsOverride != prev.cfg.targetFpsOverride) ||
+                             (next.smoothVrrCap != prev.cfg.smoothVrrCap) ||
                              (next.pacerMode != prev.cfg.pacerMode);
     bool pipelineChanged = (next.displayPipeline != prev.cfg.displayPipeline);
     bool vrrChanged = (next.autoVrr != prev.cfg.autoVrr);
     bool classicTurnedOn = (!prev.cfg.classicConsoleMode && next.classicConsoleMode);
 
-    int monitorHz = DetectMaxMonitorHz();
+    bool liveGameRunning = (sess_.hProc && WaitForSingleObject(sess_.hProc, 0) == WAIT_TIMEOUT);
+    int monitorHz = liveGameRunning
+        ? DetectProcessMonitorHz(sess_.pid, prev.monitorHz)
+        : DetectMaxMonitorHz();
     int newTargetFps = ComputeSafeTargetFps(next, monitorHz);
 
-    if (fpsOrPacerChanged && sess_.hProc && proof_ && proof_->isValid() && !txtBuf_.empty() &&
-        WaitForSingleObject(sess_.hProc, 0) == WAIT_TIMEOUT) {
-        sess_.forceSpinPacer = (next.pacerMode == "SPIN");
-        PatchReport rep{};
-        const RdataSlice* rdataPtr = rdata_.bytes.empty() ? nullptr : &rdata_;
-        if (sess_.is64) {
-            ApplyPatchesX64(sess_.hProc, sess_.baseAddr, txtBuf_, textRva_, iat_,
-                            static_cast<uint32_t>(newTargetFps), rep, *proof_, &sess_, rdataPtr, &LoadOrFetchSignedSigManifest);
-        } else {
-            ApplyPatchesX86(sess_.hProc, sess_.baseAddr, txtBuf_, textRva_, iat_,
-                            static_cast<uint32_t>(newTargetFps), rep, *proof_, &sess_, rdataPtr, &LoadOrFetchSignedSigManifest);
-        }
+    if ((fpsOrPacerChanged || newTargetFps != prev.targetFps) && liveGameRunning) {
+        applyLiveTargetFpsUpdateOnWorker(monitorHz, newTargetFps, next.pacerMode == "SPIN");
+        newTargetFps = getSnapshot().targetFps;
     }
 
     // Fast policy recompute without slow ADLX/NVAPI/EDID re-probe!
@@ -1335,7 +1504,7 @@ void AppController::handleApplyPrefs(const ModConfig& updated) {
     // Apply VRR immediately when user explicitly switches VRR to ON ("YES")!
     bool vrrAppliedNow = false;
     if (vrrChanged && next.autoVrr == "YES") {
-        vrrAppliedNow = ApplyRecommendedVrrFixes(vrr_);
+        vrrAppliedNow = ApplyRecommendedVrrFixes(vrr_, true);
     }
 
     UiLang lang = GetUiLang();
@@ -1346,6 +1515,9 @@ void AppController::handleApplyPrefs(const ModConfig& updated) {
         snap_.lang = lang;
         snap_.monitorHz = monitorHz;
         snap_.targetFps = newTargetFps;
+        if (prefsSeq > snap_.appliedPrefsSeq) {
+            snap_.appliedPrefsSeq = prefsSeq;
+        }
         refreshDisplaySummaryLocked(snap_);
         if (classicTurnedOn) {
             snap_.bannerKind = BannerKind::ClassicCmdConfirm;
@@ -1416,17 +1588,19 @@ void AppController::handleApplyPrefs(const ModConfig& updated) {
 void AppController::handleKeyActivationDone(Command& cmd) {
     UiLang lang = getSnapshot().lang;
     if (cmd.actOutcome == UiActivateOutcome::NeedsSpooferConfirm) {
-        std::lock_guard<std::mutex> lk(snapMu_);
-        snap_.keyActivationBusy = false;
-        snap_.bannerKind = BannerKind::SpooferConfirm;
-        snap_.pendingSpooferKey = cmd.strArg;
-        snap_.bannerText = Pick6(lang,
-            "HWID spoofer detected. Bind license key anyway?",
-            "Обнаружен HWID спуфер. Привязать ключ всё равно?",
-            "Spoofer HWID détecté. Lier la clé quand même ?",
-            "HWID spoofer algılandı. Anahtar yine de bağlansın mı?",
-            "تم رصد مغير HWID. ربط المفتاح على أي حال؟",
-            "Wykryto spoofer HWID. Przypisać klucz mimo to?");
+        {
+            std::lock_guard<std::mutex> lk(snapMu_);
+            snap_.keyActivationBusy = false;
+            snap_.bannerKind = BannerKind::SpooferConfirm;
+            snap_.pendingSpooferKey = cmd.strArg;
+            snap_.bannerText = Pick6(lang,
+                "HWID spoofer detected. Bind license key anyway?",
+                "Обнаружен HWID спуфер. Привязать ключ всё равно?",
+                "Spoofer HWID détecté. Lier la clé quand même ?",
+                "HWID spoofer algılandı. Anahtar yine de bağlansın mı?",
+                "تم رصد مغير HWID. ربط المفتاح على أي حال؟",
+                "Wykryto spoofer HWID. Przypisać klucz mimo to?");
+        }
         publishSnapshot(false);
         return;
     }
@@ -1434,29 +1608,77 @@ void AppController::handleKeyActivationDone(Command& cmd) {
     if (cmd.actOutcome == UiActivateOutcome::Ok && cmd.actProof) {
         bool upgradedLive = false;
         if (trialWatchdog_.isActive()) {
-            upgradedLive = trialWatchdog_.upgradeLiveAfterActivation(cmd.actSession.licenseKey, std::move(*cmd.actProof));
+            // Open real paid online session before handing off live from TrialWatchdog -> PaidLeaseWatchdog
+            OnlineLeaseResponse liveLease{};
+            std::optional<AuthProof> liveProof;
+            ActivateStatus liveSt = StartOnlineSession(
+                cmd.actSession.identity, cmd.actSession.licenseKey, liveLease, liveProof, &GetWatchdogHttpClient());
+            if (liveSt == ActivateStatus::Ok && liveProof) {
+                auth_.identity = cmd.actSession.identity;
+                auth_.installId = cmd.actSession.installId;
+                upgradedLive = trialWatchdog_.upgradeLiveAfterActivation(
+                    cmd.actSession.licenseKey, std::move(*liveProof), &liveLease);
+                if (upgradedLive) {
+                    UiSnapshot cur = getSnapshot();
+                    paidWatchdog_.start(&auth_, &sess_, &(*proof_), static_cast<uint32_t>(cur.targetFps));
+                }
+            } else {
+                {
+                    std::lock_guard<std::mutex> lk(snapMu_);
+                    snap_.keyActivationBusy = false;
+                    if (liveSt == ActivateStatus::SwitchCooldown && liveLease.retryAfterSec > 0) {
+                        snap_.cooldownRetryAfterSec = liveLease.retryAfterSec;
+                    }
+                    snap_.keyErrorText = ActivateErrorMessage(liveSt, lang, liveLease.retryAfterSec);
+                }
+                publishSnapshot(false);
+                return;
+            }
         } else {
             proof_ = std::move(cmd.actProof);
+            auth_.identity = cmd.actSession.identity;
+            auth_.installId = cmd.actSession.installId;
             auth_.licensed = true;
+            auth_.hasSavedPaidKey = true;
             auth_.trialActive = false;
             auth_.licenseKey = cmd.actSession.licenseKey;
+            auth_.paidSeatEpoch = cmd.actSession.paidSeatEpoch;
+            auth_.paidLeaseTtlSec = cmd.actSession.paidLeaseTtlSec;
+            auth_.paidHeartbeatSec = cmd.actSession.paidHeartbeatSec;
+            auth_.cooldownRetryAfterSec = 0;
         }
 
         if (!upgradedLive && sess_.hProc && WaitForSingleObject(sess_.hProc, 0) == WAIT_TIMEOUT &&
             proof_ && proof_->isValid() && !txtBuf_.empty()) {
-            UiSnapshot cur = getSnapshot();
-            AcquireHighResTimerPeriod();
-            ApplySystemPerformanceOptimizations(sess_.hProc, sess_.pid, &sess_, activePlan_.allowSwapEffectUpgradeWrite);
-            PatchReport rep{};
-            const RdataSlice* rdataPtr = rdata_.bytes.empty() ? nullptr : &rdata_;
-            if (sess_.is64) {
-                ApplyPatchesX64(sess_.hProc, sess_.baseAddr, txtBuf_, textRva_, iat_,
-                                static_cast<uint32_t>(cur.targetFps), rep, *proof_, &sess_, rdataPtr, &LoadOrFetchSignedSigManifest);
-            } else {
-                ApplyPatchesX86(sess_.hProc, sess_.baseAddr, txtBuf_, textRva_, iat_,
-                                static_cast<uint32_t>(cur.targetFps), rep, *proof_, &sess_, rdataPtr, &LoadOrFetchSignedSigManifest);
+            OnlineLeaseResponse liveLease{};
+            std::optional<AuthProof> liveProof;
+            if (StartOnlineSession(auth_.identity, auth_.licenseKey, liveLease, liveProof, &GetWatchdogHttpClient()) == ActivateStatus::Ok && liveProof) {
+                proof_ = std::move(liveProof);
+                auth_.paidSessionId = liveLease.sessionId;
+                auth_.paidNextNonce = liveLease.nextNonce;
+                auth_.paidSeatEpoch = liveLease.seatEpoch;
+                auth_.paidLeaseTtlSec = liveLease.ttlSec;
+                auth_.paidHeartbeatSec = liveLease.heartbeatSec;
+                UiSnapshot cur = getSnapshot();
+                AcquireHighResTimerPeriod();
+                ApplySystemPerformanceOptimizations(sess_.hProc, sess_.pid, &sess_, activePlan_.allowSwapEffectUpgradeWrite);
+                PatchReport rep{};
+                const RdataSlice* rdataPtr = rdata_.bytes.empty() ? nullptr : &rdata_;
+                if (sess_.is64) {
+                    ApplyPatchesX64(sess_.hProc, sess_.baseAddr, txtBuf_, textRva_, iat_,
+                                    static_cast<uint32_t>(cur.targetFps), rep, *proof_, &sess_, rdataPtr, &LoadOrFetchSignedSigManifest);
+                } else {
+                    ApplyPatchesX86(sess_.hProc, sess_.baseAddr, txtBuf_, textRva_, iat_,
+                                    static_cast<uint32_t>(cur.targetFps), rep, *proof_, &sess_, rdataPtr, &LoadOrFetchSignedSigManifest);
+                }
+                paidWatchdog_.start(&auth_, &sess_, &(*proof_), static_cast<uint32_t>(cur.targetFps));
+                upgradedLive = true;
             }
-            upgradedLive = true;
+        }
+
+        if (!upgradedLive && sess_.hProc) {
+            // Prior session was paused/reverted and live re-apply did not start; release stale handle cleanly
+            cleanupActiveSessionOnWorker(false, false);
         }
 
         {
@@ -1464,14 +1686,14 @@ void AppController::handleKeyActivationDone(Command& cmd) {
             snap_.keyActivationBusy = false;
             snap_.keyErrorText.clear();
             snap_.authState = AuthProbeState::Licensed;
+            snap_.cooldownRetryAfterSec = 0;
             snap_.maskedKey = MaskLicenseKeyForDisplay(auth_.licenseKey);
             snap_.pendingSpooferKey.clear();
-            snap_.phase = (sess_.hProc && WaitForSingleObject(sess_.hProc, 0) == WAIT_TIMEOUT)
-                ? AppPhase::Active : AppPhase::Ready;
+            snap_.phase = upgradedLive ? AppPhase::Active : AppPhase::Ready;
             if (!cmd.actSavedAny) {
                 snap_.bannerKind = BannerKind::Warning;
                 snap_.bannerText = Pick6(lang,
-                    "Key active, but Windows Defender blocked offline save.",
+                    "Key active, but Windows Defender blocked local key save.",
                     "Ключ активен, но Defender заблокировал сохранение.",
                     "Clé active, mais Windows Defender a bloqué la sauvegarde.",
                     "Anahtar etkin ancak Windows Defender kaydı engelledi.",
@@ -1492,14 +1714,17 @@ void AppController::handleKeyActivationDone(Command& cmd) {
                   "CR1M Pro \xC2\xB7 Odblokowano Pro"),
             upgradedLive
                 ? Pick6(lang, "Upgraded live cleanly", "Активировано без перезапуска", "Activé à chaud", "Kesintisiz yükseltildi", "تم الترقية فوراً", "Aktywowano na żywo")
-                : Pick6(lang, "Offline license saved", "Офлайн-лицензия сохранена", "Licence hors ligne enregistrée", "Çevrimdışı lisans kaydedildi", "تم حفظ الترخيص محلياً", "Licencja offline zapisana"));
+                : Pick6(lang, "Active on this PC (hardware free)", "Активировано на этом ПК", "Actif sur ce PC", "Bu PC'de etkinleştirildi", "نشط على هذا الجهاز", "Aktywne na tym PC"));
         return;
     }
 
     {
         std::lock_guard<std::mutex> lk(snapMu_);
         snap_.keyActivationBusy = false;
-        snap_.keyErrorText = ActivateErrorMessage(cmd.actErr, lang);
+        if (cmd.actErr == ActivateStatus::SwitchCooldown && cmd.actSession.cooldownRetryAfterSec > 0) {
+            snap_.cooldownRetryAfterSec = cmd.actSession.cooldownRetryAfterSec;
+        }
+        snap_.keyErrorText = ActivateErrorMessage(cmd.actErr, lang, cmd.actSession.cooldownRetryAfterSec);
     }
     publishSnapshot(false);
 }
@@ -1514,7 +1739,7 @@ void AppController::handleInstallOta() {
     }
     publishSnapshot(false);
 
-    if (trialWatchdog_.isActive()) {
+    if (trialWatchdog_.isActive() || paidWatchdog_.isActive() || sess_.hProc) {
         cleanupActiveSessionOnWorker(true, false);
     }
 
@@ -1644,11 +1869,17 @@ void AppController::pollLiveSessionOnWorker() {
         }
     }
 
-    // 2. Active Licensed Session Guard: ZERO Toolhelp snapshots & ZERO disk/registry I/O while gaming!
-    // Uses ~100ns WaitForSingleObject(hProc, 0) at 1 Hz and GetPriorityClass at 0.2 Hz (every 5s).
+    // 2. Active Licensed Session Guard + Paid Online Lease Watchdog (1 Hz process & lease tick, 0.2 Hz prio guard)
     if (sess_.hProc && !trialWatchdog_.isActive() && (now - lastProcCheckMs_) >= 1000ULL) {
         lastProcCheckMs_ = now;
-        if (WaitForSingleObject(sess_.hProc, 0) != WAIT_TIMEOUT) {
+        PaidLeaseTickResult pr{};
+        if (paidWatchdog_.isActive()) {
+            pr = paidWatchdog_.tick();
+        } else if (WaitForSingleObject(sess_.hProc, 0) != WAIT_TIMEOUT) {
+            pr.gameExited = true;
+        }
+
+        if (pr.gameExited) {
             cleanupActiveSessionOnWorker(false, false);
             DWORD pMs = 0, pSt = 0, pWg = 0;
             ScanRunningWotbPids(pMs, pSt, pWg);
@@ -1666,11 +1897,114 @@ void AppController::pollLiveSessionOnWorker() {
                 snap_.blitzRunningVanilla = (pMs || pSt || pWg);
             }
             publishSnapshot(false);
+        } else if (pr.superseded) {
+            paidWatchdog_.stopAndRevert(false, false);
+            if (proof_) proof_->revoke();
+            proof_.reset();
+            cleanupActiveSessionOnWorker(false, false);
+            UiLang lang = UiLang::EN;
+            {
+                std::lock_guard<std::mutex> lk(snapMu_);
+                lang = snap_.lang;
+                snap_.authState = AuthProbeState::PaidCooldown;
+                snap_.cooldownRetryAfterSec = (pr.retryAfterSec > 0) ? pr.retryAfterSec : 86400ULL;
+                snap_.phase = AppPhase::AttentionRequired;
+                snap_.activeClient.clear();
+                snap_.activePid = 0;
+                snap_.bannerKind = BannerKind::Warning;
+                snap_.bannerText = Pick6(lang,
+                    "License moved to another PC. Blitz reverted safely to 60 FPS.",
+                    "Лицензия перенесена на другой ПК. Blitz возвращён на 60 FPS.",
+                    "Licence déplacée sur un autre PC. Blitz remis à 60 FPS.",
+                    "Lisans başka bir PC'ye taşındı. Blitz güvenle 60 FPS'ye döndü.",
+                    "تم نقل الترخيص إلى جهاز آخر. عادت Blitz بأمان إلى 60 FPS.",
+                    "Licencja przeniesiona na inny PC. Blitz wrócił do 60 FPS.");
+            }
+            emitToast(
+                Pick6(lang, "CR1M Pro \xC2\xB7 Seat Moved", "CR1M Pro \xC2\xB7 Ключ перенесён", "CR1M Pro \xC2\xB7 Licence déplacée", "CR1M Pro \xC2\xB7 Lisans Taşındı", "CR1M Pro \xC2\xB7 تم نقل المقعد", "CR1M Pro \xC2\xB7 Licencja przeniesiona"),
+                Pick6(lang, "Active on another Windows PC", "Активно на другом ПК Windows", "Actif sur un autre PC Windows", "Başka bir Windows PC'de aktif", "نشط على جهاز Windows آخر", "Aktywne na innym komputerze"),
+                true);
+            publishSnapshot(true);
+        } else if (pr.transfersLocked) {
+            paidWatchdog_.stopAndRevert(false, false);
+            if (proof_) proof_->revoke();
+            proof_.reset();
+            cleanupActiveSessionOnWorker(false, false);
+            UiLang lang = UiLang::EN;
+            {
+                std::lock_guard<std::mutex> lk(snapMu_);
+                lang = snap_.lang;
+                snap_.authState = AuthProbeState::PaidTransfersLocked;
+                snap_.phase = AppPhase::AttentionRequired;
+                snap_.activeClient.clear();
+                snap_.activePid = 0;
+                snap_.bannerKind = BannerKind::Warning;
+                snap_.bannerText = ActivateErrorMessage(ActivateStatus::TransfersLocked, lang);
+            }
+            publishSnapshot(true);
+        } else if (pr.revoked) {
+            paidWatchdog_.stopAndRevert(false, false);
+            DeleteLicenseReceiptAllSlots();
+            if (proof_) proof_->revoke();
+            proof_.reset();
+            auth_.licensed = false;
+            auth_.hasSavedPaidKey = false;
+            cleanupActiveSessionOnWorker(false, false);
+            UiLang lang = UiLang::EN;
+            {
+                std::lock_guard<std::mutex> lk(snapMu_);
+                lang = snap_.lang;
+                snap_.authState = AuthProbeState::LicenseRevoked;
+                snap_.phase = AppPhase::AttentionRequired;
+                snap_.activeClient.clear();
+                snap_.activePid = 0;
+                snap_.maskedKey.clear();
+                snap_.bannerKind = BannerKind::Error;
+                snap_.bannerText = ActivateErrorMessage(ActivateStatus::Revoked, lang);
+            }
+            publishSnapshot(true);
+        } else if (pr.offlineExpired) {
+            paidWatchdog_.stopAndRevert(false, false);
+            if (proof_) proof_->revoke();
+            proof_.reset();
+            cleanupActiveSessionOnWorker(false, false);
+            UiLang lang = UiLang::EN;
+            {
+                std::lock_guard<std::mutex> lk(snapMu_);
+                lang = snap_.lang;
+                snap_.authState = AuthProbeState::PaidOffline;
+                snap_.phase = AppPhase::AttentionRequired;
+                snap_.activeClient.clear();
+                snap_.activePid = 0;
+                snap_.bannerKind = BannerKind::Warning;
+                snap_.bannerText = Pick6(lang,
+                    "Lost cr1m.net connection; paused safely at 60 FPS. Reconnect & Retry.",
+                    "Связь с cr1m.net потеряна; пауза на 60 FPS. Нажмите Повторить.",
+                    "Connexion cr1m.net perdue ; pause à 60 FPS. Reconnectez et réessayez.",
+                    "cr1m.net bağlantısı kesildi; 60 FPS'de duraklatıldı. Yeniden deneyin.",
+                    "انقطع الاتصال بـ cr1m.net؛ توقف بأمان على 60 FPS. أعد الاتصال.",
+                    "Utracono połączenie z cr1m.net; pauza 60 FPS. Spróbuj ponownie.");
+            }
+            publishSnapshot(true);
         } else if ((now - lastPrioGuardMs_) >= 5000ULL) {
             lastPrioGuardMs_ = now;
             if (GetPriorityClass(sess_.hProc) != HIGH_PRIORITY_CLASS) {
                 SetPriorityClass(sess_.hProc, HIGH_PRIORITY_CLASS);
             }
+        }
+    }
+
+    // 2b. Display-Adaptive Monitor Hz Guard (5s cadence while Blitz is live):
+    // Detects moving Blitz between monitors or laptop AC/battery refresh rate changes and adapts live!
+    if (sess_.hProc && (now - lastDisplayPollMs_) >= 5000ULL &&
+        WaitForSingleObject(sess_.hProc, 0) == WAIT_TIMEOUT) {
+        lastDisplayPollMs_ = now;
+        UiSnapshot cur = getSnapshot();
+        int liveHz = DetectProcessMonitorHz(sess_.pid, cur.monitorHz);
+        int desiredFps = ComputeSafeTargetFps(cur.cfg, liveHz);
+        if (liveHz != cur.monitorHz) {
+            applyLiveTargetFpsUpdateOnWorker(liveHz, desiredFps, cur.cfg.pacerMode == "SPIN");
+            publishSnapshot(false);
         }
     }
 
@@ -1773,23 +2107,25 @@ void AppController::workerMain() {
                     break;
                 }
                 case CmdType::ApplyPrefs:
-                    handleApplyPrefs(cmd.cfgArg);
+                    handleApplyPrefs(cmd.cfgArg, cmd.seqArg);
                     break;
                 case CmdType::ApplyVrrFix: {
-                    ApplyRecommendedVrrFixes(vrr_);
+                    ApplyRecommendedVrrFixes(vrr_, true);
                     UiLang lang = UiLang::EN;
                     {
                         std::lock_guard<std::mutex> lk(snapMu_);
                         lang = snap_.lang;
                         refreshDisplaySummaryLocked(snap_);
-                        snap_.bannerKind = BannerKind::None;
-                        snap_.bannerText.clear();
+                        if (snap_.bannerKind == BannerKind::VrrFixPrompt) {
+                            snap_.bannerKind = BannerKind::None;
+                            snap_.bannerText.clear();
+                        }
                     }
                     emitToast(
-                        Pick6(lang, "CR1M Pro \xC2\xB7 VRR Updated", "CR1M Pro \xC2\xB7 VRR обновлён", "CR1M Pro \xC2\xB7 VRR mis à jour", "CR1M Pro \xC2\xB7 VRR Güncellendi", "CR1M Pro \xC2\xB7 تم تحديث VRR", "CR1M Pro \xC2\xB7 VRR zaktualizowany"),
+                        Pick6(lang, "CR1M Pro \xC2\xB7 VRR Enabled", "CR1M Pro \xC2\xB7 VRR включён", "CR1M Pro \xC2\xB7 VRR activé", "CR1M Pro \xC2\xB7 VRR Etkin", "CR1M Pro \xC2\xB7 تم تفعيل VRR", "CR1M Pro \xC2\xB7 VRR włączony"),
                         vrr_.manualControlPanelNeeded
-                            ? Pick6(lang, "Confirm G-SYNC / FreeSync in GPU app", "Проверьте G-SYNC / FreeSync в панели GPU", "Confirmez G-SYNC / FreeSync dans l'app GPU", "GPU uygulamasında G-SYNC / FreeSync doğrulayın", "أكد تفعيل G-SYNC / FreeSync في تطبيق GPU", "Potwierdź G-SYNC / FreeSync w panelu GPU")
-                            : Pick6(lang, "Recommended VRR optimizations applied", "Настройки VRR применены", "Optimisations VRR appliquées", "Önerilen VRR ayarları uygulandı", "تم تطبيق إعدادات VRR الموصى بها", "Zastosowano zalecane ustawienia VRR"));
+                            ? Pick6(lang, "Windows VRR enabled; verify GPU panel", "Windows VRR включён; проверьте панель GPU", "VRR Windows activé ; vérifiez le panneau GPU", "Windows VRR açık; GPU panelini doğrulayın", "تم تفعيل Windows VRR؛ تحقق من لوحة GPU", "Windows VRR włączony; sprawdź panel GPU")
+                            : Pick6(lang, "Windows VRR & display sync enabled", "Windows VRR и синхронизация включены", "VRR Windows et synchronisation activés", "Windows VRR ve ekran senkronizasyonu etkin", "تم تفعيل Windows VRR ومزامنة الشاشة", "Włączono Windows VRR i synchronizację"));
                     break;
                 }
                 case CmdType::OpenGpuApp:
@@ -1829,7 +2165,7 @@ void AppController::workerMain() {
                     ModConfig next = getSnapshot().cfg;
                     next.classicConsoleMode = true;
                     SaveUserPrefs(next);
-                    if (trialWatchdog_.isActive()) {
+                    if (trialWatchdog_.isActive() || paidWatchdog_.isActive() || sess_.hProc) {
                         cleanupActiveSessionOnWorker(true, false);
                     }
                     if (notifyHwnd_ && relaunchCmdMsg_) {
@@ -1838,26 +2174,67 @@ void AppController::workerMain() {
                     break;
                 }
                 case CmdType::RefreshAll: {
-                    ModConfig cfg = getSnapshot().cfg;
+                    UiSnapshot curSnap = getSnapshot();
+                    ModConfig cfg = curSnap.cfg;
                     vrr_ = AuditVrrHardware(cfg);
                     activePlan_ = vrr_.preflightPlan;
-                    int monHz = DetectMaxMonitorHz();
+                    bool liveGame = (sess_.hProc && WaitForSingleObject(sess_.hProc, 0) == WAIT_TIMEOUT);
+                    int monHz = liveGame
+                        ? DetectProcessMonitorHz(sess_.pid, DetectMaxMonitorHz())
+                        : DetectMaxMonitorHz();
                     int tgtFps = ComputeSafeTargetFps(cfg, monHz);
+                    if (liveGame && (monHz != curSnap.monitorHz || tgtFps != curSnap.targetFps)) {
+                        applyLiveTargetFpsUpdateOnWorker(monHz, tgtFps, cfg.pacerMode == "SPIN");
+                        tgtFps = getSnapshot().targetFps;
+                    }
                     ClientInventory inv = DiscoverClients();
                     lastInstallScanMs_ = GetTickCount64();
                     lastPidPollMs_ = lastInstallScanMs_;
+                    lastDisplayPollMs_ = lastInstallScanMs_;
+
+                    // Also re-probe online seat/trial status if currently blocked or retrying
+                    bool shouldReprobe = !sess_.hProc && (
+                        !proof_ || !proof_->isValid() ||
+                        curSnap.authState == AuthProbeState::PaidCooldown ||
+                        curSnap.authState == AuthProbeState::PaidTransfersLocked ||
+                        curSnap.authState == AuthProbeState::PaidOffline ||
+                        curSnap.authState == AuthProbeState::TrialOffline ||
+                        curSnap.authState == AuthProbeState::TrialRateLimited ||
+                        curSnap.authState == AuthProbeState::TrialServerError);
+                    AuthProbeResult pr{};
+                    if (shouldReprobe) {
+                        pr = ProbeAuthAndTrialStatus(auth_, proof_);
+                    }
+
                     {
                         std::lock_guard<std::mutex> lk(snapMu_);
                         snap_.inv = inv;
                         snap_.monitorHz = monHz;
                         snap_.targetFps = tgtFps;
                         snap_.blitzRunningVanilla = (inv.pidMs || inv.pidSteam || inv.pidWgc);
+                        if (shouldReprobe) {
+                            snap_.authState = pr.state;
+                            snap_.trialRemainingSec = pr.trialRemainingSec;
+                            snap_.cooldownRetryAfterSec = pr.cooldownRetryAfterSec;
+                            snap_.maskedKey = (auth_.licensed || auth_.hasSavedPaidKey)
+                                ? MaskLicenseKeyForDisplay(auth_.licenseKey) : "";
+                            if (pr.state == AuthProbeState::Licensed || pr.state == AuthProbeState::TrialAvailable) {
+                                snap_.phase = AppPhase::Ready;
+                                if (snap_.bannerKind == BannerKind::Error || snap_.bannerKind == BannerKind::Warning) {
+                                    snap_.bannerKind = BannerKind::None;
+                                    snap_.bannerText.clear();
+                                }
+                            } else {
+                                snap_.phase = AppPhase::AttentionRequired;
+                            }
+                        }
                         refreshDisplaySummaryLocked(snap_);
                     }
                     publishSnapshot(false);
                     break;
                 }
                 case CmdType::RefreshPidsOnly: {
+                    RefreshWinVrrRegStatus(vrr_);
                     uint64_t nowMs = GetTickCount64();
                     if ((nowMs - lastInstallScanMs_) >= 30000ULL && !sess_.hProc) {
                         ClientInventory inv = DiscoverClients();
@@ -1872,11 +2249,13 @@ void AppController::workerMain() {
                             if (snap_.inv.hasMs != inv.hasMs || snap_.inv.steamExe != inv.steamExe ||
                                 snap_.inv.wgcExe != inv.wgcExe || snap_.inv.pidMs != inv.pidMs ||
                                 snap_.inv.pidSteam != inv.pidSteam || snap_.inv.pidWgc != inv.pidWgc ||
-                                snap_.monitorHz != monHz || snap_.targetFps != tgtFps) {
+                                snap_.monitorHz != monHz || snap_.targetFps != tgtFps ||
+                                snap_.winVrrEnabled != vrr_.winVrrRegEnabled) {
                                 snap_.inv = inv;
                                 snap_.monitorHz = monHz;
                                 snap_.targetFps = tgtFps;
                                 snap_.blitzRunningVanilla = (inv.pidMs || inv.pidSteam || inv.pidWgc);
+                                refreshDisplaySummaryLocked(snap_);
                                 changed = true;
                             }
                         }
@@ -1888,12 +2267,14 @@ void AppController::workerMain() {
                         bool changed = false;
                         {
                             std::lock_guard<std::mutex> lk(snapMu_);
-                            if (snap_.inv.pidMs != pMs || snap_.inv.pidSteam != pSt || snap_.inv.pidWgc != pWg) {
+                            if (snap_.inv.pidMs != pMs || snap_.inv.pidSteam != pSt || snap_.inv.pidWgc != pWg ||
+                                snap_.winVrrEnabled != vrr_.winVrrRegEnabled) {
                                 snap_.inv.pidMs = pMs;
                                 snap_.inv.pidSteam = pSt;
                                 snap_.inv.pidWgc = pWg;
                                 if (pMs) snap_.inv.hasMs = true;
                                 snap_.blitzRunningVanilla = (pMs || pSt || pWg);
+                                refreshDisplaySummaryLocked(snap_);
                                 changed = true;
                             }
                         }

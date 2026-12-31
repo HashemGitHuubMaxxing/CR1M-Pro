@@ -32,17 +32,19 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
     DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory,
     IDWriteFactory, IDWriteFontCollection, IDWriteRenderingParams, IDWriteTextFormat,
     IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, SetWindowRgn,
+    CreateRoundRectRgn, DeleteObject, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+    SetWindowRgn,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICImagingFactory,
@@ -104,8 +106,8 @@ pub fn monitor_dpi(hmon: HMONITOR) -> u32 {
     }
 }
 
-/// Applies Win11 native rounded corners (`DWMWCP_ROUND`), border tint, and dark mode chrome,
-/// or falls back cleanly to `SetWindowRgn(CreateRoundRectRgn)` on Windows 10.
+/// Applies Win11 native rounded corners (`DWMWCP_ROUND` or `DWMWCP_DONOTROUND` when maximized),
+/// border tint, and dark mode chrome, or falls back cleanly to `SetWindowRgn` on Windows 10.
 pub fn apply_window_frame_chrome(
     hwnd: HWND,
     is_dark: bool,
@@ -113,6 +115,18 @@ pub fn apply_window_frame_chrome(
     width_px: i32,
     height_px: i32,
     dpi: u32,
+) {
+    apply_window_frame_chrome_ex(hwnd, is_dark, dwm_border_colorref, width_px, height_px, dpi, false);
+}
+
+pub fn apply_window_frame_chrome_ex(
+    hwnd: HWND,
+    is_dark: bool,
+    dwm_border_colorref: u32,
+    width_px: i32,
+    height_px: i32,
+    dpi: u32,
+    is_maximized: bool,
 ) {
     let dark_val: i32 = if is_dark { 1 } else { 0 };
     unsafe {
@@ -124,7 +138,11 @@ pub fn apply_window_frame_chrome(
         );
     }
     if is_windows_11_or_newer() {
-        let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        let pref: DWM_WINDOW_CORNER_PREFERENCE = if is_maximized {
+            DWMWCP_DONOTROUND
+        } else {
+            DWMWCP_ROUND
+        };
         let border = COLORREF(dwm_border_colorref);
         unsafe {
             let _ = DwmSetWindowAttribute(
@@ -140,12 +158,16 @@ pub fn apply_window_frame_chrome(
                 size_of::<COLORREF>() as u32,
             );
         }
+    } else if is_maximized {
+        unsafe {
+            let _ = SetWindowRgn(hwnd, None, true);
+        }
     } else if width_px > 0 && height_px > 0 {
         let r = ((12.0 * dpi as f32) / 96.0).round() as i32;
         unsafe {
             let rgn = CreateRoundRectRgn(0, 0, width_px + 1, height_px + 1, r * 2, r * 2);
-            if !rgn.is_invalid() {
-                let _ = SetWindowRgn(hwnd, Some(rgn), true);
+            if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+                let _ = DeleteObject(rgn.into());
             }
         }
     }
@@ -163,6 +185,9 @@ pub struct TextStyles {
     pub sans_reg_sub: IDWriteTextFormat,
     pub mono_reg_ui: IDWriteTextFormat,
     pub mono_reg_tag: IDWriteTextFormat,
+    pub sans_bold_doc_h: IDWriteTextFormat,
+    pub sans_semi_doc_sub: IDWriteTextFormat,
+    pub sans_reg_doc_body: IDWriteTextFormat,
 }
 
 pub struct CachedGeometries {
@@ -453,6 +478,35 @@ fn build_text_styles(
         Ok(fmt)
     };
 
+    let make_wrap_fmt = |family: &str,
+                         weight: DWRITE_FONT_WEIGHT,
+                         base_size: f32,
+                         allow_rtl: bool|
+     -> Result<IDWriteTextFormat> {
+        let wfam = to_wide_null(family);
+        let fmt = unsafe {
+            dwrite.CreateTextFormat(
+                PCWSTR(wfam.as_ptr()),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                (base_size * sc * 2.0).round() * 0.5,
+                w!("en-us"),
+            )?
+        };
+        unsafe {
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = fmt.SetReadingDirection(if allow_rtl {
+                dir
+            } else {
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+            });
+        }
+        Ok(fmt)
+    };
+
     Ok(TextStyles {
         text_size,
         is_rtl,
@@ -465,6 +519,9 @@ fn build_text_styles(
         sans_reg_sub: make_fmt(font_sans, DWRITE_FONT_WEIGHT_NORMAL, 11.5, true)?,
         mono_reg_ui: make_fmt(font_mono, DWRITE_FONT_WEIGHT_NORMAL, 12.0, false)?,
         mono_reg_tag: make_fmt(font_mono, DWRITE_FONT_WEIGHT_NORMAL, 11.0, false)?,
+        sans_bold_doc_h: make_wrap_fmt(font_sans, DWRITE_FONT_WEIGHT_BOLD, 13.0, true)?,
+        sans_semi_doc_sub: make_wrap_fmt(font_sans, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0, true)?,
+        sans_reg_doc_body: make_wrap_fmt(font_sans, DWRITE_FONT_WEIGHT_NORMAL, 11.8, true)?,
     })
 }
 
@@ -1017,6 +1074,64 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    pub fn draw_maximize_icon(&self, cx: f32, cy: f32, color: Rgba) {
+        let rc = RectF::new(cx - 4.8, cy - 4.8, 9.6, 9.6);
+        self.stroke_rounded(rc, 1.5, color, 1.35);
+    }
+
+    pub fn draw_restore_icon(&self, f: &D2DFactories, cx: f32, cy: f32, color: Rgba) {
+        let front = RectF::new(cx - 5.0, cy - 2.6, 7.6, 7.6);
+        self.stroke_rounded(front, 1.2, color, 1.3);
+        if let Some(b) = self.solid(color) {
+            unsafe {
+                // Top and right edges of the rear window frame
+                self.rt.DrawLine(
+                    pt2(cx - 2.4, cy - 5.0),
+                    pt2(cx + 5.0, cy - 5.0),
+                    b,
+                    1.3,
+                    &f.stroke_round,
+                );
+                self.rt.DrawLine(
+                    pt2(cx + 5.0, cy - 5.0),
+                    pt2(cx + 5.0, cy + 2.4),
+                    b,
+                    1.3,
+                    &f.stroke_round,
+                );
+            }
+        }
+    }
+
+    pub fn draw_wrapped_text(
+        &self,
+        f: &D2DFactories,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: RectF,
+        color: Rgba,
+    ) {
+        if text.is_empty() || rect.w <= 2.0 {
+            return;
+        }
+        if let (Some(brush), Ok(layout)) =
+            (self.solid(color), f.make_layout(text, fmt, rect.w, rect.h.max(10_000.0)))
+        {
+            let ox = self.snap(rect.x);
+            let oy = self.snap(rect.y);
+            unsafe {
+                let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                self.rt.DrawTextLayout(
+                    pt2(ox, oy),
+                    &layout,
+                    brush,
+                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+        }
+    }
+
     pub fn draw_close_icon(&self, f: &D2DFactories, cx: f32, cy: f32, color: Rgba) {
         if let Some(b) = self.solid(color) {
             unsafe {
@@ -1214,6 +1329,24 @@ pub fn measure_text_width(f: &D2DFactories, text: &str, fmt: &IDWriteTextFormat)
         let mut metrics = Default::default();
         if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
             return metrics.widthIncludingTrailingWhitespace;
+        }
+    }
+    0.0
+}
+
+pub fn measure_wrapped_text_height(
+    f: &D2DFactories,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+    max_w: f32,
+) -> f32 {
+    if text.is_empty() || max_w <= 2.0 {
+        return 0.0;
+    }
+    if let Ok(layout) = f.make_layout(text, fmt, max_w, 100_000.0) {
+        let mut metrics = Default::default();
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+            return metrics.height.ceil();
         }
     }
     0.0

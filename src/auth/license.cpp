@@ -6,6 +6,7 @@
 #include "cr1m/clients.hpp"
 #include "cr1m/config.hpp"
 #include "cr1m/i18n.hpp"
+#include "cr1m/install_identity.hpp"
 #include "cr1m/trial.hpp"
 #include "cr1m/util.hpp"
 #include <shellapi.h>
@@ -150,71 +151,6 @@ bool LoadValidLocalTombstone(const std::string& licDir,
     return found;
 }
 
-bool LoadAnyLocalRevocationTombstone(const std::string& licDir,
-                                     const HwidBundle& hb,
-                                     std::string& outKey,
-                                     std::string& outVerdict) {
-    outKey.clear();
-    outVerdict.clear();
-
-    std::string coreHash;
-    ComputeCoreHwidHash(hb, coreHash);
-    std::vector<std::string> legacyHashes;
-    ComputeLegacyHwidHashes(hb, legacyHashes);
-
-    std::vector<std::string> candidates;
-    if (!licDir.empty()) {
-        std::string fileCert;
-        if (ReadFileUtf8W(Utf8ToWide(GetRevocationCertPath(licDir)), fileCert) && !fileCert.empty()) {
-            candidates.push_back(fileCert);
-        }
-    }
-    std::string regCert;
-    if (ReadRegCr1mStringW(L"RevocationCert", regCert) && !regCert.empty()) {
-        candidates.push_back(regCert);
-    }
-
-    std::string bestTs;
-    bool found = false;
-    for (const auto& c : candidates) {
-        std::string clean = StripWhitespace(c);
-        if (clean.size() < 620 || clean.size() > 2400) continue;
-        size_t s1 = clean.find('|');
-        if (s1 == std::string::npos) continue;
-        size_t s2 = clean.find('|', s1 + 1);
-        if (s2 == std::string::npos) continue;
-        size_t s3 = clean.find('|', s2 + 1);
-        if (s3 == std::string::npos) continue;
-
-        std::string proto = clean.substr(0, s1);
-        std::string candKey = clean.substr(s1 + 1, s2 - s1 - 1);
-        std::string candHash = clean.substr(s2 + 1, s3 - s2 - 1);
-        if (!CtEqualStr(proto, "CR1M-STATUS-V1") || !IsValidLicenseKeyFormat(candKey)) continue;
-
-        bool hashMatches = (!coreHash.empty() && CtEqualStr(candHash, coreHash));
-        if (!hashMatches) {
-            for (const auto& lh : legacyHashes) {
-                if (CtEqualStr(candHash, lh)) { hashMatches = true; break; }
-            }
-        }
-        if (!hashMatches) continue;
-
-        std::string v, ts;
-        if (ParseAndVerifySignedStatusCert(clean, candKey, candHash, "", v, ts) &&
-            (v == "revoked" || v == "hwid_mismatch")) {
-            if (!found || ts > bestTs) {
-                outKey = candKey;
-                outVerdict = v;
-                bestTs = ts;
-                found = true;
-            }
-        }
-    }
-    WipeStr(coreHash);
-    for (auto& lh : legacyHashes) WipeStr(lh);
-    return found;
-}
-
 void PrintRevocationBlockMessage(const std::string& verdict) {
     SetColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
     if (verdict == "hwid_mismatch") {
@@ -266,96 +202,6 @@ std::string BuildJsonStringArray(const std::vector<std::string>& items) {
     }
     out += "]";
     return out;
-}
-
-std::optional<AuthProof> TryLoadOrActivateReceiptText(const HwidBundle& hb,
-                                                      const std::string& rawText,
-                                                      const std::string& sourceFilePath,
-                                                      const std::string& licDir,
-                                                      const std::string& cachedLicPath,
-                                                      bool nonInteractive,
-                                                      std::string& outLicenseKey,
-                                                      bool& outRevoked,
-                                                      std::string& outMismatchKey,
-                                                      std::string* outPendingSpooferKey = nullptr,
-                                                      bool* outSavedAny = nullptr) {
-    outRevoked = false;
-    outLicenseKey.clear();
-    std::string raw = Trim(rawText);
-    if (raw.empty()) return std::nullopt;
-
-    if (raw.rfind("CR1M-V2|", 0) == 0) {
-        std::string receiptIssuedAt;
-        ReceiptVerifyStatus vStatus = ReceiptVerifyStatus::Invalid;
-        auto proof = VerifySignedReceiptEx(hb, raw, outLicenseKey, &receiptIssuedAt, vStatus);
-        if (vStatus == ReceiptVerifyStatus::ValidSigHwidMismatch) {
-            if (outMismatchKey.empty() && IsValidLicenseKeyFormat(outLicenseKey)) {
-                outMismatchKey = outLicenseKey;
-            }
-            outLicenseKey.clear();
-            return std::nullopt;
-        }
-        if (!proof) return std::nullopt;
-
-        bool upgraded = false;
-        bool needUpgrade = (vStatus == ReceiptVerifyStatus::MatchedLegacy);
-        if (!CheckLicenseRevocationFailOpen(hb, outLicenseKey, receiptIssuedAt, licDir,
-                                            cachedLicPath, sourceFilePath, &upgraded, needUpgrade)) {
-            outRevoked = true;
-            outLicenseKey.clear();
-            proof->revoke();
-            return std::nullopt;
-        }
-        if (!upgraded) {
-            SaveLicenseReceiptAllSlots(StripWhitespace(raw));
-        }
-        return proof;
-    }
-
-    if (!sourceFilePath.empty()) {
-        std::string normKey = NormalizeLicenseKeyPaste(raw);
-        if (IsValidLicenseKeyFormat(normKey)) {
-            if (outPendingSpooferKey && hb.spoof.hasPurchaseWarning()) {
-                *outPendingSpooferKey = normKey;
-                return std::nullopt;
-            }
-            if (!ConfirmSpooferBeforeBind(hb, nonInteractive)) return std::nullopt;
-            ConPrint(TR("  [+] Found license.key — activating online...\n",
-                        "  [+] \xD0\x9D\xD0\xB0\xD0\xB9\xD0\xB4\xD0\xB5\xD0\xBD license.key \xE2\x80\x94 \xD0\xB2\xD1\x8B\xD0\xBF\xD0\xBE\xD0\xBB\xD0\xBD\xD1\x8F\xD0\xB5\xD1\x82\xD1\x81\xD1\x8F \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD-\xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB0\xD1\x86\xD0\xB8\xD1\x8F...\n"));
-            std::optional<AuthProof> proof;
-            ActivateStatus st = ActivateLicenseKeyOnline(hb, normKey, licDir, cachedLicPath, outLicenseKey, proof, outSavedAny);
-            if (st == ActivateStatus::Ok && proof) {
-                SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-                ConPrint(TR("  [OK] License activated and bound to this PC!\n\n",
-                            "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xB8 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD1\x8F\xD0\xB7\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBA \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC\xD1\x83 \xD0\x9F\xD0\x9A!\n\n"));
-                SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
-                return proof;
-            }
-            PrintActivationError(st);
-            if (st == ActivateStatus::Revoked) outRevoked = true;
-        }
-    }
-    return std::nullopt;
-}
-
-std::optional<AuthProof> TryLoadOrActivateKeyFile(const HwidBundle& hb,
-                                                  const std::string& filePath,
-                                                  const std::string& licDir,
-                                                  const std::string& cachedLicPath,
-                                                  bool nonInteractive,
-                                                  std::string& outLicenseKey,
-                                                  bool& outRevoked,
-                                                  std::string& outMismatchKey,
-                                                  std::string* outPendingSpooferKey = nullptr,
-                                                  bool* outSavedAny = nullptr) {
-    outRevoked = false;
-    outLicenseKey.clear();
-    if (filePath.empty()) return std::nullopt;
-    std::string text;
-    if (!ReadFileUtf8W(Utf8ToWide(filePath), text)) return std::nullopt;
-    return TryLoadOrActivateReceiptText(hb, text, filePath, licDir, cachedLicPath,
-                                        nonInteractive, outLicenseKey, outRevoked, outMismatchKey,
-                                        outPendingSpooferKey, outSavedAny);
 }
 
 } // namespace
@@ -424,7 +270,7 @@ PersistentHttpsClient::~PersistentHttpsClient() {
     close();
 }
 
-void PersistentHttpsClient::close() {
+void PersistentHttpsClient::closeLocked() {
     if (hConn_) {
         WinHttpCloseHandle(static_cast<HINTERNET>(hConn_));
         hConn_ = nullptr;
@@ -436,14 +282,19 @@ void PersistentHttpsClient::close() {
     connectedHost_.clear();
 }
 
-bool PersistentHttpsClient::ensureConnected(const std::wstring& host, DWORD connectMs, DWORD rwMs) {
+void PersistentHttpsClient::close() {
+    std::lock_guard<std::mutex> lk(mu_);
+    closeLocked();
+}
+
+bool PersistentHttpsClient::ensureConnectedLocked(const std::wstring& host, DWORD connectMs, DWORD rwMs) {
     if (hSess_ && hConn_ && connectedHost_ == host) {
         WinHttpSetTimeouts(static_cast<HINTERNET>(hSess_),
                            static_cast<int>(connectMs), static_cast<int>(connectMs),
                            static_cast<int>(rwMs), static_cast<int>(rwMs));
         return true;
     }
-    close();
+    closeLocked();
     HINTERNET hs = WinHttpOpen(CR1M_USER_AGENT_W, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hs) {
@@ -472,12 +323,17 @@ bool PersistentHttpsClient::ensureConnected(const std::wstring& host, DWORD conn
 bool PersistentHttpsClient::postJson(const std::wstring& host, const std::wstring& path,
                                      const std::string& jsonBody, DWORD connectMs, DWORD rwMs,
                                      DWORD& outHttpCode, std::string& outRespBody) {
+    std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        // Another thread is currently using this warm Keep-Alive handle; fall back cleanly to an ephemeral connection!
+        return HttpsPostJson(host, path, jsonBody, connectMs, rwMs, outHttpCode, outRespBody);
+    }
     outHttpCode = 0;
     outRespBody.clear();
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool wasWarm = (hSess_ != nullptr && hConn_ != nullptr && connectedHost_ == host);
-        if (!ensureConnected(host, connectMs, rwMs)) return false;
+        if (!ensureConnectedLocked(host, connectMs, rwMs)) return false;
 
         bool ok = false;
         HINTERNET hReq = WinHttpOpenRequest(static_cast<HINTERNET>(hConn_), L"POST", path.c_str(),
@@ -521,7 +377,7 @@ bool PersistentHttpsClient::postJson(const std::wstring& host, const std::wstrin
             WinHttpCloseHandle(hReq);
         }
         if (ok) return true;
-        close();
+        closeLocked();
         if (!wasWarm) break;
     }
     return false;
@@ -565,6 +421,85 @@ bool SaveLicenseReceiptAllSlots(const std::string& receipt) {
     return anyOk;
 }
 
+bool SavePaidLicenseKeyAllSlots(const std::string& licenseKey) {
+    std::string norm = NormalizeLicenseKeyPaste(licenseKey);
+    if (!IsValidLicenseKeyFormat(norm)) return false;
+    return SaveLicenseReceiptAllSlots("CR1M-KEY-V3|" + norm);
+}
+
+bool ExtractLicenseKeyFromSavedText(const std::string& rawText, std::string& outKey) {
+    outKey.clear();
+    std::string clean = StripWhitespace(rawText);
+    if (clean.empty() || clean.size() > 4096) return false;
+
+    if (clean.rfind("CR1M-KEY-V3|", 0) == 0) {
+        std::string cand = NormalizeLicenseKeyPaste(clean.substr(12));
+        if (IsValidLicenseKeyFormat(cand)) {
+            outKey = std::move(cand);
+            return true;
+        }
+        return false;
+    }
+    if (clean.rfind("CR1M-V2|", 0) == 0) {
+        size_t sep = clean.find('|', 8);
+        if (sep != std::string::npos && sep > 8) {
+            std::string cand = NormalizeLicenseKeyPaste(clean.substr(8, sep - 8));
+            if (IsValidLicenseKeyFormat(cand)) {
+                outKey = std::move(cand);
+                return true;
+            }
+        }
+        return false;
+    }
+    std::string cand = NormalizeLicenseKeyPaste(clean);
+    if (IsValidLicenseKeyFormat(cand)) {
+        outKey = std::move(cand);
+        return true;
+    }
+    return false;
+}
+
+bool FindSavedLicenseKeyAllSlots(std::string& outKey, std::string* outSourcePath) {
+    outKey.clear();
+    if (outSourcePath) outSourcePath->clear();
+
+    auto tryFile = [&](const std::string& path) -> bool {
+        if (path.empty()) return false;
+        std::string txt;
+        if (!ReadFileUtf8W(Utf8ToWide(path), txt) || txt.empty()) return false;
+        if (ExtractLicenseKeyFromSavedText(txt, outKey)) {
+            if (outSourcePath) *outSourcePath = path;
+            return true;
+        }
+        return false;
+    };
+
+    std::string appDir = GetAppDataBaseDir();
+    std::string localDir = GetLocalAppDataBaseDir();
+    std::string progDir = GetProgramDataBaseDir();
+
+    if (tryFile(appDir + "\\license.key")) return true;
+    if (!localDir.empty() && localDir != appDir && tryFile(localDir + "\\license.key")) return true;
+    {
+        std::string regVal;
+        if (ReadRegCr1mStringW(L"LicenseReceipt", regVal) &&
+            ExtractLicenseKeyFromSavedText(regVal, outKey)) {
+            return true;
+        }
+    }
+    if (!progDir.empty() && progDir != appDir && progDir != localDir &&
+        tryFile(progDir + "\\license.key")) {
+        return true;
+    }
+
+    std::string portableCandidates[2] = { GetExeDirA() + "\\license.key", "license.key" };
+    for (const auto& p : portableCandidates) {
+        if (p == (appDir + "\\license.key")) continue;
+        if (tryFile(p)) return true;
+    }
+    return false;
+}
+
 void DeleteLicenseReceiptAllSlots(const std::string& extraSourcePath) {
     auto rmFile = [](const std::string& path) {
         if (path.empty()) return;
@@ -578,6 +513,8 @@ void DeleteLicenseReceiptAllSlots(const std::string& extraSourcePath) {
     if (!localDir.empty()) rmFile(localDir + "\\license.key");
     std::string progDir = GetProgramDataBaseDir();
     if (!progDir.empty()) rmFile(progDir + "\\license.key");
+    std::string exeDir = GetExeDirA();
+    if (!exeDir.empty()) rmFile(exeDir + "\\license.key");
     if (!extraSourcePath.empty()) rmFile(extraSourcePath);
     DeleteRegCr1mValueW(L"LicenseReceipt");
 }
@@ -1432,7 +1369,348 @@ bool CheckLicenseRevocationFailOpen(const HwidBundle& hb,
     return true;
 }
 
-ActivateStatus ActivateLicenseKeyOnline(const HwidBundle& hb,
+std::string BuildLeaseCanonicalMessage(const std::string& verdict,
+                                       const std::string& licenseKey,
+                                       const std::string& installId,
+                                       const std::string& sessionId,
+                                       uint64_t seatEpoch,
+                                       uint64_t ttlSec,
+                                       const std::string& clientNonce,
+                                       const std::string& nextNonce) {
+    return "CR1M-LEASE-V1|" + verdict + "|" + licenseKey + "|" + installId + "|" +
+           sessionId + "|" + std::to_string(seatEpoch) + "|" + std::to_string(ttlSec) +
+           "|" + clientNonce + "|" + nextNonce;
+}
+
+std::optional<AuthProof> VerifySignedLeaseStatement(const std::string& verdict,
+                                                    const std::string& licenseKey,
+                                                    const std::string& installId,
+                                                    const std::string& sessionId,
+                                                    uint64_t seatEpoch,
+                                                    uint64_t ttlSec,
+                                                    const std::string& clientNonce,
+                                                    const std::string& nextNonce,
+                                                    const std::string& sigHex) {
+    if (verdict != "ready" && verdict != "active" &&
+        verdict != "seat_superseded" && verdict != "revoked") {
+        return std::nullopt;
+    }
+    if (!IsValidLicenseKeyFormat(licenseKey) || installId.size() != 64 ||
+        sessionId.empty() || clientNonce.size() < 16 || nextNonce.empty() ||
+        sigHex.size() != 512) {
+        return std::nullopt;
+    }
+
+    std::string payload = BuildLeaseCanonicalMessage(
+        verdict, licenseKey, installId, sessionId, seatEpoch, ttlSec, clientNonce, nextNonce);
+    uint64_t pubHash = 0;
+    bool sigOk = VerifyRsaSha256WithEmbeddedPub(payload, sigHex, &pubHash);
+    WipeStr(payload);
+    if (!sigOk) return std::nullopt;
+
+    if (verdict == "ready" || verdict == "active") {
+        // 25s in-game QPC cave lease window fed continuously by PaidLeaseWatchdogController
+        return AuthProof(pubHash ^ detail::kTokSalt, false, 25ULL);
+    }
+    return std::nullopt;
+}
+
+namespace {
+
+ActivateStatus CallSessionCheckOrStart(const InstallIdentity& id,
+                                       const std::string& rawKey,
+                                       const char* apiPathUtf8,
+                                       const wchar_t* apiPathWide,
+                                       OnlineLeaseResponse& outResp,
+                                       std::optional<AuthProof>& outProof,
+                                       PersistentHttpsClient* client) {
+    outResp = OnlineLeaseResponse{};
+    outProof.reset();
+
+    std::string key = NormalizeLicenseKeyPaste(rawKey);
+    if (!IsValidLicenseKeyFormat(key)) {
+        return ActivateStatus::InvalidFormat;
+    }
+    if (!id.isValid()) {
+        return ActivateStatus::ServerError;
+    }
+
+    std::string clientNonce;
+    if (!GenerateRandomHex(16, clientNonce)) {
+        return ActivateStatus::ServerError;
+    }
+    std::string tsUtc = FormatUtcIso8601Now();
+    std::string dpopSig;
+    if (!SignDpopRequest(id, apiPathUtf8, key, "none", clientNonce, tsUtc, dpopSig)) {
+        return ActivateStatus::ServerError;
+    }
+
+    std::string reqJson = "{\"licenseKey\":\"" + JsonEscape(key) +
+                          "\",\"installId\":\"" + JsonEscape(id.installId) +
+                          "\",\"dpopPubHex\":\"" + JsonEscape(id.dpopPubHex) +
+                          "\",\"clientNonce\":\"" + JsonEscape(clientNonce) +
+                          "\",\"clientTsUtc\":\"" + JsonEscape(tsUtc) +
+                          "\",\"dpopSig\":\"" + JsonEscape(dpopSig) +
+                          "\",\"clientVersion\":\"" + JsonEscape(kModVersion) + "\"}";
+
+    DWORD httpCode = 0;
+    std::string resp;
+    auto doPost = [&]() -> bool {
+        if (client) {
+            return client->postJson(CR1M_API_HOST_W, apiPathWide, reqJson, 6000, 8000, httpCode, resp);
+        }
+        return HttpsPostJson(CR1M_API_HOST_W, apiPathWide, reqJson, 6000, 8000, httpCode, resp);
+    };
+    bool gotHttp = doPost();
+    if (!gotHttp || httpCode >= 500 || httpCode == 409) {
+        Sleep(250);
+        gotHttp = doPost();
+    }
+    WipeStr(reqJson);
+
+    outResp.networkOk = gotHttp;
+    outResp.httpCode = httpCode;
+    if (!gotHttp) return ActivateStatus::NetworkError;
+
+    JsonExtractStringField(resp, "error", outResp.errorCode);
+    JsonExtractUint64Field(resp, "retryAfterSec", outResp.retryAfterSec);
+
+    if (httpCode == 400) {
+        if (outResp.errorCode == "INVALID_KEY_FORMAT") return ActivateStatus::InvalidFormat;
+        return ActivateStatus::ServerError;
+    }
+    if (httpCode == 404) {
+        if (outResp.errorCode == "LICENSE_NOT_FOUND") return ActivateStatus::NotFound;
+        return ActivateStatus::ServerError;
+    }
+    if (httpCode == 429) return ActivateStatus::RateLimited;
+
+    if (httpCode == 403) {
+        if (outResp.errorCode == "SWITCH_COOLDOWN") {
+            return ActivateStatus::SwitchCooldown;
+        }
+        if (outResp.errorCode == "TRANSFERS_LOCKED") {
+            return ActivateStatus::TransfersLocked;
+        }
+        if (outResp.errorCode == "LICENSE_REVOKED") {
+            // Require valid RSA-2048 signature on revoked verdict before trusting it to wipe local keys!
+            std::string proto, verdict, respKey, respInstall, respSess, respClientNonce, respNextNonce, sigAlg, sigHex;
+            uint64_t seatEpoch = 0, ttlSec = 0;
+            if (JsonExtractStringField(resp, "protocol", proto) && proto == "CR1M-LEASE-V1" &&
+                JsonExtractStringField(resp, "verdict", verdict) && verdict == "revoked" &&
+                JsonExtractStringField(resp, "licenseKey", respKey) && respKey == key &&
+                JsonExtractStringField(resp, "installId", respInstall) && respInstall == id.installId &&
+                JsonExtractStringField(resp, "sessionId", respSess) &&
+                JsonExtractStringField(resp, "clientNonce", respClientNonce) && respClientNonce == clientNonce &&
+                JsonExtractStringField(resp, "nextNonce", respNextNonce) &&
+                JsonExtractStringField(resp, "signatureAlg", sigAlg) && sigAlg == "rsa-sha256" &&
+                JsonExtractStringField(resp, "signature", sigHex)) {
+                JsonExtractUint64Field(resp, "seatEpoch", seatEpoch);
+                JsonExtractUint64Field(resp, "ttlSec", ttlSec);
+                std::string canon = BuildLeaseCanonicalMessage(
+                    verdict, respKey, respInstall, respSess, seatEpoch, ttlSec, respClientNonce, respNextNonce);
+                bool verified = VerifyRsaSha256WithEmbeddedPub(canon, sigHex, nullptr);
+                WipeStr(canon);
+                if (verified) {
+                    outResp.verdict = "revoked";
+                    outResp.signatureVerified = true;
+                    return ActivateStatus::Revoked;
+                }
+            }
+            return ActivateStatus::BadSignature;
+        }
+        return ActivateStatus::ServerError;
+    }
+
+    if (httpCode != 200) return ActivateStatus::ServerError;
+
+    bool apiOk = false;
+    std::string proto, verdict, respKey, respInstall, respSess, respClientNonce, respNextNonce, sigAlg, sigHex;
+    uint64_t seatEpoch = 0, ttlSec = 0, hbSec = 120;
+    bool transferred = false;
+    if (!JsonExtractBoolField(resp, "ok", apiOk) || !apiOk ||
+        !JsonExtractStringField(resp, "protocol", proto) || proto != "CR1M-LEASE-V1" ||
+        !JsonExtractStringField(resp, "verdict", verdict) ||
+        !JsonExtractStringField(resp, "licenseKey", respKey) || respKey != key ||
+        !JsonExtractStringField(resp, "installId", respInstall) || respInstall != id.installId ||
+        !JsonExtractStringField(resp, "sessionId", respSess) ||
+        !JsonExtractStringField(resp, "clientNonce", respClientNonce) || respClientNonce != clientNonce ||
+        !JsonExtractStringField(resp, "nextNonce", respNextNonce) ||
+        !JsonExtractStringField(resp, "signatureAlg", sigAlg) || sigAlg != "rsa-sha256" ||
+        !JsonExtractStringField(resp, "signature", sigHex)) {
+        return ActivateStatus::BadSignature;
+    }
+    JsonExtractUint64Field(resp, "seatEpoch", seatEpoch);
+    JsonExtractUint64Field(resp, "ttlSec", ttlSec);
+    JsonExtractUint64Field(resp, "heartbeatSec", hbSec);
+    JsonExtractBoolField(resp, "transferred", transferred);
+
+    const bool isStartEndpoint = (std::strcmp(apiPathUtf8, "/api/session/start") == 0);
+    if (isStartEndpoint) {
+        if (verdict != "active" || respSess == "none" || respNextNonce == "none") {
+            return ActivateStatus::BadSignature;
+        }
+    } else if (verdict != "ready") {
+        return ActivateStatus::BadSignature;
+    }
+
+    auto proof = VerifySignedLeaseStatement(
+        verdict, respKey, respInstall, respSess, seatEpoch, ttlSec, respClientNonce, respNextNonce, sigHex);
+    if (!proof) {
+        return ActivateStatus::BadSignature;
+    }
+
+    outResp.verdict = verdict;
+    outResp.sessionId = respSess;
+    outResp.nextNonce = respNextNonce;
+    outResp.seatEpoch = seatEpoch;
+    outResp.ttlSec = ttlSec > 0 ? ttlSec : 360ULL;
+    outResp.heartbeatSec = hbSec > 0 ? hbSec : 120ULL;
+    outResp.transferred = transferred;
+    outResp.signatureVerified = true;
+    outProof = std::move(proof);
+    return ActivateStatus::Ok;
+}
+
+} // namespace
+
+ActivateStatus CheckOnlineSeat(const InstallIdentity& id,
+                               const std::string& rawKey,
+                               OnlineLeaseResponse& outResp,
+                               std::optional<AuthProof>& outProof,
+                               PersistentHttpsClient* client) {
+    return CallSessionCheckOrStart(id, rawKey, "/api/session/check", L"/api/session/check",
+                                   outResp, outProof, client);
+}
+
+ActivateStatus StartOnlineSession(const InstallIdentity& id,
+                                  const std::string& rawKey,
+                                  OnlineLeaseResponse& outResp,
+                                  std::optional<AuthProof>& outProof,
+                                  PersistentHttpsClient* client) {
+    return CallSessionCheckOrStart(id, rawKey, "/api/session/start", L"/api/session/start",
+                                   outResp, outProof, client);
+}
+
+OnlineLeaseResponse HeartbeatOnlineSession(const InstallIdentity& id,
+                                           const std::string& licenseKey,
+                                           const std::string& sessionId,
+                                           const std::string& nonce,
+                                           std::optional<AuthProof>& outProof,
+                                           PersistentHttpsClient* client,
+                                           DWORD connectMs,
+                                           DWORD rwMs) {
+    OnlineLeaseResponse outResp{};
+    outProof.reset();
+    if (!id.isValid() || !IsValidLicenseKeyFormat(licenseKey) || sessionId.empty() || nonce.empty()) {
+        return outResp;
+    }
+
+    std::string clientNonce;
+    if (!GenerateRandomHex(16, clientNonce)) return outResp;
+    std::string tsUtc = FormatUtcIso8601Now();
+    std::string dpopSig;
+    if (!SignDpopRequest(id, "/api/session/heartbeat", licenseKey, sessionId, nonce, tsUtc, dpopSig)) {
+        return outResp;
+    }
+
+    std::string reqJson = "{\"licenseKey\":\"" + JsonEscape(licenseKey) +
+                          "\",\"installId\":\"" + JsonEscape(id.installId) +
+                          "\",\"sessionId\":\"" + JsonEscape(sessionId) +
+                          "\",\"nonce\":\"" + JsonEscape(nonce) +
+                          "\",\"clientNonce\":\"" + JsonEscape(clientNonce) +
+                          "\",\"clientTsUtc\":\"" + JsonEscape(tsUtc) +
+                          "\",\"dpopSig\":\"" + JsonEscape(dpopSig) + "\"}";
+
+    DWORD httpCode = 0;
+    std::string resp;
+    bool gotHttp = client
+        ? client->postJson(CR1M_API_HOST_W, L"/api/session/heartbeat", reqJson, connectMs, rwMs, httpCode, resp)
+        : HttpsPostJson(CR1M_API_HOST_W, L"/api/session/heartbeat", reqJson, connectMs, rwMs, httpCode, resp);
+    WipeStr(reqJson);
+
+    outResp.networkOk = gotHttp;
+    outResp.httpCode = httpCode;
+    if (!gotHttp) return outResp;
+
+    JsonExtractStringField(resp, "error", outResp.errorCode);
+    if (httpCode != 200) return outResp;
+
+    bool apiOk = false;
+    std::string proto, verdict, respKey, respInstall, respSess, respClientNonce, respNextNonce, sigAlg, sigHex;
+    uint64_t seatEpoch = 0, ttlSec = 0, hbSec = 120;
+    if (!JsonExtractBoolField(resp, "ok", apiOk) || !apiOk ||
+        !JsonExtractStringField(resp, "protocol", proto) || proto != "CR1M-LEASE-V1" ||
+        !JsonExtractStringField(resp, "verdict", verdict) ||
+        !JsonExtractStringField(resp, "licenseKey", respKey) || respKey != licenseKey ||
+        !JsonExtractStringField(resp, "installId", respInstall) || respInstall != id.installId ||
+        !JsonExtractStringField(resp, "sessionId", respSess) || respSess != sessionId ||
+        !JsonExtractStringField(resp, "clientNonce", respClientNonce) || respClientNonce != clientNonce ||
+        !JsonExtractStringField(resp, "nextNonce", respNextNonce) ||
+        !JsonExtractStringField(resp, "signatureAlg", sigAlg) || sigAlg != "rsa-sha256" ||
+        !JsonExtractStringField(resp, "signature", sigHex)) {
+        return outResp;
+    }
+    JsonExtractUint64Field(resp, "seatEpoch", seatEpoch);
+    JsonExtractUint64Field(resp, "ttlSec", ttlSec);
+    JsonExtractUint64Field(resp, "heartbeatSec", hbSec);
+
+    if (verdict == "active") {
+        auto proof = VerifySignedLeaseStatement(
+            verdict, respKey, respInstall, respSess, seatEpoch, ttlSec, respClientNonce, respNextNonce, sigHex);
+        if (!proof) return outResp;
+        outProof = std::move(proof);
+    } else if (verdict == "seat_superseded" || verdict == "revoked") {
+        std::string canon = BuildLeaseCanonicalMessage(
+            verdict, respKey, respInstall, respSess, seatEpoch, ttlSec, respClientNonce, respNextNonce);
+        bool sigOk = VerifyRsaSha256WithEmbeddedPub(canon, sigHex, nullptr);
+        WipeStr(canon);
+        if (!sigOk) return outResp;
+    } else {
+        return outResp;
+    }
+
+    outResp.signatureVerified = true;
+    outResp.verdict = verdict;
+    outResp.sessionId = respSess;
+    outResp.nextNonce = respNextNonce;
+    outResp.seatEpoch = seatEpoch;
+    outResp.ttlSec = ttlSec > 0 ? ttlSec : 360ULL;
+    outResp.heartbeatSec = hbSec > 0 ? hbSec : 120ULL;
+    return outResp;
+}
+
+bool EndOnlineSession(const InstallIdentity& id,
+                      const std::string& licenseKey,
+                      const std::string& sessionId,
+                      const std::string& nonce,
+                      PersistentHttpsClient* client,
+                      DWORD connectMs,
+                      DWORD rwMs) {
+    if (!id.isValid() || !IsValidLicenseKeyFormat(licenseKey) || sessionId.empty() || nonce.empty()) {
+        return false;
+    }
+    std::string tsUtc = FormatUtcIso8601Now();
+    std::string dpopSig;
+    if (!SignDpopRequest(id, "/api/session/end", licenseKey, sessionId, nonce, tsUtc, dpopSig)) {
+        return false;
+    }
+    std::string reqJson = "{\"licenseKey\":\"" + JsonEscape(licenseKey) +
+                          "\",\"installId\":\"" + JsonEscape(id.installId) +
+                          "\",\"sessionId\":\"" + JsonEscape(sessionId) +
+                          "\",\"nonce\":\"" + JsonEscape(nonce) +
+                          "\",\"clientTsUtc\":\"" + JsonEscape(tsUtc) +
+                          "\",\"dpopSig\":\"" + JsonEscape(dpopSig) + "\"}";
+    DWORD httpCode = 0;
+    std::string resp;
+    bool ok = client
+        ? client->postJson(CR1M_API_HOST_W, L"/api/session/end", reqJson, connectMs, rwMs, httpCode, resp)
+        : HttpsPostJson(CR1M_API_HOST_W, L"/api/session/end", reqJson, connectMs, rwMs, httpCode, resp);
+    WipeStr(reqJson);
+    return ok && httpCode == 200;
+}
+
+ActivateStatus ActivateLicenseKeyOnline(const HwidBundle& /*hb*/,
                                         const std::string& rawInput,
                                         const std::string& licDir,
                                         const std::string& licPath,
@@ -1448,92 +1726,33 @@ ActivateStatus ActivateLicenseKeyOnline(const HwidBundle& hb,
         return ActivateStatus::InvalidFormat;
     }
 
-    const std::string& primaryHwid = (hb.coreId.size() >= 8) ? hb.coreId : hb.physTrialId;
-    std::string reqJson = "{\"licenseKey\":\"" + JsonEscape(key) +
-                          "\",\"hwid\":\"" + JsonEscape(primaryHwid) +
-                          "\",\"hwidVersion\":3";
-    if (!hb.physTrialId.empty() && hb.physTrialId != primaryHwid) {
-        reqJson += ",\"legacyHwid\":\"" + JsonEscape(hb.physTrialId) + "\"";
-    }
-    if (!hb.legacyCandidateIds.empty()) {
-        reqJson += ",\"legacyHwids\":" + BuildJsonStringArray(hb.legacyCandidateIds);
-    }
-    if (!hb.cpuHash.empty())    reqJson += ",\"cpuHash\":\"" + JsonEscape(hb.cpuHash) + "\"";
-    if (!hb.uuidHash.empty())   reqJson += ",\"uuidHash\":\"" + JsonEscape(hb.uuidHash) + "\"";
-    if (!hb.boardHash.empty())  reqJson += ",\"boardHash\":\"" + JsonEscape(hb.boardHash) + "\"";
-    if (!hb.osGuidHash.empty()) reqJson += ",\"osGuidHash\":\"" + JsonEscape(hb.osGuidHash) + "\"";
-    reqJson += "}";
-
-    DWORD httpCode = 0;
-    std::string resp;
-    bool gotHttp = HttpsPostJson(CR1M_API_HOST_W, L"/api/license/activate", reqJson, 8000, 10000, httpCode, resp);
-    if (!gotHttp) {
-        Sleep(350);
-        gotHttp = HttpsPostJson(CR1M_API_HOST_W, L"/api/license/activate", reqJson, 8000, 10000, httpCode, resp);
-    }
-    WipeStr(reqJson);
-
-    if (!gotHttp) return ActivateStatus::NetworkError;
-
-    std::string errCode;
-    JsonExtractStringField(resp, "error", errCode);
-
-    if (httpCode == 400) {
-        if (errCode == "INVALID_KEY_FORMAT") return ActivateStatus::InvalidFormat;
-        return ActivateStatus::ServerError;
-    }
-    if (httpCode == 404) {
-        if (errCode == "LICENSE_NOT_FOUND") return ActivateStatus::NotFound;
-        return ActivateStatus::ServerError;
-    }
-    if (httpCode == 429) return ActivateStatus::RateLimited;
-    if (httpCode == 403) {
-        if (errCode == "LICENSE_REVOKED") return ActivateStatus::Revoked;
-        if (errCode == "HWID_MISMATCH") return ActivateStatus::HwidMismatch;
-        return ActivateStatus::ServerError;
-    }
-    if (httpCode != 200) return ActivateStatus::ServerError;
-
-    bool apiOk = false;
-    std::string respKey, hwidHash, issuedAt, signature, sigAlg;
-    if (!JsonExtractBoolField(resp, "ok", apiOk) || !apiOk ||
-        !JsonExtractStringField(resp, "licenseKey", respKey) ||
-        !JsonExtractStringField(resp, "hwidHash", hwidHash) ||
-        !JsonExtractStringField(resp, "issuedAt", issuedAt) ||
-        !JsonExtractStringField(resp, "signature", signature) ||
-        !JsonExtractStringField(resp, "signatureAlg", sigAlg)) {
+    InstallIdentity id{};
+    if (!LoadOrCreateInstallIdentity(id)) {
         return ActivateStatus::ServerError;
     }
 
-    if (respKey != key || sigAlg != "rsa-sha256") {
-        return ActivateStatus::BadSignature;
+    OnlineLeaseResponse leaseResp{};
+    std::optional<AuthProof> proof;
+    ActivateStatus st = CheckOnlineSeat(id, key, leaseResp, proof);
+    if (st != ActivateStatus::Ok || !proof) {
+        return st;
     }
 
-    std::string receipt = "CR1M-V2|" + respKey + "|" + hwidHash + "|" + issuedAt + "|" + signature;
-    std::string verifiedKey;
-    ReceiptVerifyStatus vStatus = ReceiptVerifyStatus::Invalid;
-    auto proof = VerifySignedReceiptEx(hb, receipt, verifiedKey, nullptr, vStatus);
-    if (!proof || (vStatus != ReceiptVerifyStatus::MatchedCore && vStatus != ReceiptVerifyStatus::MatchedLegacy)) {
-        WipeStr(receipt);
-        return ActivateStatus::BadSignature;
-    }
-
-    bool savedAny = SaveLicenseReceiptAllSlots(receipt);
+    bool savedAny = SavePaidLicenseKeyAllSlots(key);
     if (!licPath.empty() && licPath != (GetAppDataBaseDir() + "\\license.key")) {
-        if (SaveLicenseKeyAtomic(licDir, licPath, receipt)) savedAny = true;
+        if (SaveLicenseKeyAtomic(licDir, licPath, "CR1M-KEY-V3|" + key)) savedAny = true;
     }
     if (!savedAny) {
         if (outSavedAny) *outSavedAny = false;
         SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-        ConPrint(TR("  [!] Warning: Windows security blocked saving the offline license file.\n"
+        ConPrint(TR("  [!] Warning: Windows security blocked saving the local license file.\n"
                     "      Your key is active for this session; add CR1M Pro.exe to Defender Controlled Folder Access if prompted again.\n",
-                    "  [!] \xD0\x92\xD0\xBD\xD0\xB8\xD0\xBC\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5: \xD0\xB7\xD0\xB0\xD1\x89\xD0\xB8\xD1\x82\xD0\xB0 Windows \xD0\xB7\xD0\xB0\xD0\xB1\xD0\xBB\xD0\xBE\xD0\xBA\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBB\xD0\xB0 \xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xBE\xD1\x84\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD-\xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8.\n"
+                    "  [!] \xD0\x92\xD0\xBD\xD0\xB8\xD0\xBC\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5: \xD0\xB7\xD0\xB0\xD1\x89\xD0\xB8\xD1\x82\xD0\xB0 Windows \xD0\xB7\xD0\xB0\xD0\xB1\xD0\xBB\xD0\xBE\xD0\xBA\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBB\xD0\xB0 \xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8.\n"
                     "      \xD0\x9A\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB5\xD0\xBD \xD0\xB2 \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB9 \xD1\x81\xD0\xB5\xD1\x81\xD1\x81\xD0\xB8\xD0\xB8; \xD0\xB4\xD0\xBE\xD0\xB1\xD0\xB0\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 CR1M Pro.exe \xD0\xB2 \xD0\xB8\xD1\x81\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F \xD0\xB7\xD0\xB0\xD1\x89\xD0\xB8\xD1\x82\xD0\xBD\xD0\xB8\xD0\xBA\xD0\xB0.\n"));
         SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
     }
     ClearRevocationTombstone(licDir);
-    WipeStr(receipt);
-    outLicenseKey = verifiedKey;
+    outLicenseKey = key;
     outProof = std::move(proof);
     return ActivateStatus::Ok;
 }
@@ -1546,11 +1765,19 @@ void PrintActivationError(ActivateStatus st) {
     } else if (st == ActivateStatus::NotFound) {
         ConPrint(TR("  [X] License key not found. Please check for typos and try again.\n",
                     "  [X] \xD0\x9A\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBD\xD0\xB5 \xD0\xBD\xD0\xB0\xD0\xB9\xD0\xB4\xD0\xB5\xD0\xBD. \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xBE\xD0\xBF\xD0\xB5\xD1\x87\xD0\xB0\xD1\x82\xD0\xBA\xD0\xB8 \xD0\xB8 \xD0\xBF\xD0\xBE\xD0\xBF\xD1\x80\xD0\xBE\xD0\xB1\xD1\x83\xD0\xB9\xD1\x82\xD0\xB5 \xD1\x81\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB0.\n"));
+    } else if (st == ActivateStatus::SwitchCooldown) {
+        ConPrint(TR("  [X] This key was recently moved to another PC (24h switch cooldown active).\n"
+                    "      Wait for the cooldown to finish or contact support@cr1m.net.\n",
+                    "  [X] \xD0\xAD\xD1\x82\xD0\xBE\xD1\x82 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBD\xD0\xB5\xD0\xB4\xD0\xB0\xD0\xB2\xD0\xBD\xD0\xBE \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xBD\xD0\xBE\xD1\x81\xD0\xB8\xD0\xBB\xD1\x81\xD1\x8F \xD0\xBD\xD0\xB0 \xD0\xB4\xD1\x80\xD1\x83\xD0\xB3\xD0\xBE\xD0\xB9 \xD0\x9F\xD0\x9A (\xD0\xB4\xD0\xB5\xD0\xB9\xD1\x81\xD1\x82\xD0\xB2\xD1\x83\xD0\xB5\xD1\x82 \xD0\xBF\xD0\xB0\xD1\x83\xD0\xB7\xD0\xB0 24\xD1\x87).\n"
+                    "      \xD0\x94\xD0\xBE\xD0\xB6\xD0\xB4\xD0\xB8\xD1\x82\xD0\xB5\xD1\x81\xD1\x8C \xD0\xBE\xD0\xBA\xD0\xBE\xD0\xBD\xD1\x87\xD0\xB0\xD0\xBD\xD0\xB8\xD1\x8F \xD0\xBF\xD0\xB0\xD1\x83\xD0\xB7\xD1\x8B \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xBD\xD0\xB0\xD0\xBF\xD0\xB8\xD1\x88\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xBD\xD0\xB0 support@cr1m.net.\n"));
+    } else if (st == ActivateStatus::TransfersLocked) {
+        ConPrint(TR("  [X] Transfers to new PCs are temporarily locked on this key for leak protection.\n"
+                    "      Write to support@cr1m.net with your Order ID to unlock or rotate your key.\n",
+                    "  [X] \xD0\x9F\xD0\xB5\xD1\x80\xD0\xB5\xD0\xBD\xD0\xBE\xD1\x81 \xD0\xBD\xD0\xB0 \xD0\xBD\xD0\xBE\xD0\xB2\xD1\x8B\xD0\xB5 \xD0\x9F\xD0\x9A \xD0\xB2\xD1\x80\xD0\xB5\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xBD\xD0\xBE \xD0\xB7\xD0\xB0\xD0\xB1\xD0\xBB\xD0\xBE\xD0\xBA\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB7\xD0\xB0\xD1\x89\xD0\xB8\xD1\x82\xD1\x8B \xD0\xBE\xD1\x82 \xD1\x83\xD1\x82\xD0\xB5\xD1\x87\xD0\xBA\xD0\xB8.\n"
+                    "      \xD0\x9D\xD0\xB0\xD0\xBF\xD0\xB8\xD1\x88\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xBD\xD0\xB0 support@cr1m.net \xD1\x81 \xD0\xBD\xD0\xBE\xD0\xBC\xD0\xB5\xD1\x80\xD0\xBE\xD0\xBC \xD0\xB7\xD0\xB0\xD0\xBA\xD0\xB0\xD0\xB7\xD0\xB0.\n"));
     } else if (st == ActivateStatus::HwidMismatch) {
-        ConPrint(TR("  [X] This license key is already bound to another PC.\n"
-                    "      If you upgraded your hardware, contact support@cr1m.net.\n",
-                    "  [X] \xD0\xAD\xD1\x82\xD0\xBE\xD1\x82 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD1\x83\xD0\xB6\xD0\xB5 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD1\x8F\xD0\xB7\xD0\xB0\xD0\xBD \xD0\xBA \xD0\xB4\xD1\x80\xD1\x83\xD0\xB3\xD0\xBE\xD0\xBC\xD1\x83 \xD0\x9F\xD0\x9A.\n"
-                    "      \xD0\x95\xD1\x81\xD0\xBB\xD0\xB8 \xD0\xB2\xD1\x8B \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xBA\xD0\xBE\xD0\xBC\xD0\xBF\xD0\xBB\xD0\xB5\xD0\xBA\xD1\x82\xD1\x83\xD1\x8E\xD1\x89\xD0\xB8\xD0\xB5, \xD0\xBD\xD0\xB0\xD0\xBF\xD0\xB8\xD1\x88\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xBD\xD0\xB0 support@cr1m.net.\n"));
+        ConPrint(TR("  [X] This license key is currently active on another PC (support@cr1m.net).\n",
+                    "  [X] \xD0\xAD\xD1\x82\xD0\xBE\xD1\x82 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD1\x81\xD0\xB5\xD0\xB9\xD1\x87\xD0\xB0\xD1\x81 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB5\xD0\xBD \xD0\xBD\xD0\xB0 \xD0\xB4\xD1\x80\xD1\x83\xD0\xB3\xD0\xBE\xD0\xBC \xD0\x9F\xD0\x9A (support@cr1m.net).\n"));
     } else if (st == ActivateStatus::Revoked) {
         ConPrint(TR("  [X] This license key has been revoked. Contact support@cr1m.net for help.\n",
                     "  [X] \xD0\xAD\xD1\x82\xD0\xBE\xD1\x82 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBE\xD1\x82\xD0\xBE\xD0\xB7\xD0\xB2\xD0\xB0\xD0\xBD. \xD0\x94\xD0\xBB\xD1\x8F \xD0\xBF\xD0\xBE\xD0\xBC\xD0\xBE\xD1\x89\xD0\xB8 \xD0\xBD\xD0\xB0\xD0\xBF\xD0\xB8\xD1\x88\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xBD\xD0\xB0 support@cr1m.net.\n"));
@@ -1561,10 +1788,8 @@ void PrintActivationError(ActivateStatus st) {
         ConPrint(TR("  [X] Could not connect to ",
                     "  [X] \xD0\x9D\xD0\xB5 \xD1\x83\xD0\xB4\xD0\xB0\xD0\xBB\xD0\xBE\xD1\x81\xD1\x8C \xD0\xBF\xD0\xBE\xD0\xB4\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB8\xD1\x82\xD1\x8C\xD1\x81\xD1\x8F \xD0\xBA ") +
                  std::string(CR1M_API_HOST) +
-                 TR(" for first-time activation.\n"
-                    "      Check your internet connection / VPN and try again (future launches work offline).\n",
-                    " \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB2\xD0\xB8\xD1\x87\xD0\xBD\xD0\xBE\xD0\xB9 \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB0\xD1\x86\xD0\xB8\xD0\xB8.\n"
-                    "      \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xB8\xD0\xBD\xD1\x82\xD0\xB5\xD1\x80\xD0\xBD\xD0\xB5\xD1\x82 / VPN \xD0\xB8 \xD0\xBF\xD0\xBE\xD0\xB2\xD1\x82\xD0\xBE\xD1\x80\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xBF\xD0\xBE\xD0\xBF\xD1\x8B\xD1\x82\xD0\xBA\xD1\x83 (\xD0\xB4\xD0\xB0\xD0\xBB\xD1\x8C\xD0\xBD\xD0\xB5\xD0\xB9\xD1\x88\xD0\xB8\xD0\xB5 \xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA\xD0\xB8 \xD1\x80\xD0\xB0\xD0\xB1\xD0\xBE\xD1\x82\xD0\xB0\xD1\x8E\xD1\x82 \xD0\xBE\xD1\x84\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD).\n"));
+                 TR(".\n      Check your internet connection / VPN and try again.\n",
+                    ".\n      \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xB8\xD0\xBD\xD1\x82\xD0\xB5\xD1\x80\xD0\xBD\xD0\xB5\xD1\x82 / VPN \xD0\xB8 \xD0\xBF\xD0\xBE\xD0\xB2\xD1\x82\xD0\xBE\xD1\x80\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xBF\xD0\xBE\xD0\xBF\xD1\x8B\xD1\x82\xD0\xBA\xD1\x83.\n"));
     } else if (st == ActivateStatus::BadSignature) {
         ConPrint(TR("  [X] License signature verification failed. Ensure you are running the official build from cr1m.net.\n",
                     "  [X] \xD0\x9E\xD1\x88\xD0\xB8\xD0\xB1\xD0\xBA\xD0\xB0 \xD0\xBF\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB8 \xD1\x86\xD0\xB8\xD1\x84\xD1\x80\xD0\xBE\xD0\xB2\xD0\xBE\xD0\xB9 \xD0\xBF\xD0\xBE\xD0\xB4\xD0\xBF\xD0\xB8\xD1\x81\xD0\xB8 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8. \xD0\x98\xD1\x81\xD0\xBF\xD0\xBE\xD0\xBB\xD1\x8C\xD0\xB7\xD1\x83\xD0\xB9\xD1\x82\xD0\xB5 \xD0\xBE\xD1\x84\xD0\xB8\xD1\x86\xD0\xB8\xD0\xB0\xD0\xBB\xD1\x8C\xD0\xBD\xD1\x83\xD1\x8E \xD1\x81\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD1\x83 \xD1\x81 cr1m.net.\n"));
@@ -1581,130 +1806,70 @@ AuthProbeResult ProbeAuthAndTrialStatus(AuthSession& outAuth,
     outAuth = AuthSession{};
     outProof.reset();
 
-    HwidBundle hb = ComputeHwidBundle();
-    outAuth.hb = hb;
-    outAuth.trialKeyId = (hb.coreId.size() >= 8) ? hb.coreId : hb.physTrialId;
+    // 1. Hardware free DPAPI + ECDSA P-256 installation identity
+    LoadOrCreateInstallIdentity(outAuth.identity);
+    outAuth.installId = outAuth.identity.installId;
 
+    // 2. Seamless zero lockout migration: check all 4 persistence slots + portable dir
+    //    Accepts CR1M-KEY-V3|<key>, legacy v2.6/v2.7 CR1M-V2|<key>|..., or plain CR1M-XXXX-XXXX-XXXX
     std::string licDir = GetAppDataBaseDir();
-    std::string licPath = licDir + "\\license.key";
+    std::string savedKey;
+    std::string savedSourcePath;
+    if (FindSavedLicenseKeyAllSlots(savedKey, &savedSourcePath)) {
+        outAuth.hasSavedPaidKey = true;
+        outAuth.licenseKey = savedKey;
 
-    std::string activeKey;
-    std::string mismatchCandidateKey;
-    std::string pendingSpooferKey;
-    bool savedAny = true;
-    bool wasRevoked = false;
+        OnlineLeaseResponse leaseResp{};
+        std::optional<AuthProof> leaseProof;
+        ActivateStatus st = CheckOnlineSeat(outAuth.identity, savedKey, leaseResp, leaseProof);
+        res.httpCode = leaseResp.httpCode;
 
-    auto tryFileSlot = [&](const std::string& p) -> std::optional<AuthProof> {
-        if (p.empty()) return std::nullopt;
-        return TryLoadOrActivateKeyFile(hb, p, licDir, licPath, true,
-                                        activeKey, wasRevoked, mismatchCandidateKey,
-                                        &pendingSpooferKey, &savedAny);
-    };
-
-    if (auto proof = tryFileSlot(licPath)) {
-        outAuth.licensed = true;
-        outAuth.licenseKey = activeKey;
-        outProof = std::move(proof);
-        res.state = AuthProbeState::Licensed;
-        res.storageSaveBlockedWarning = !savedAny;
-        return res;
-    }
-    if (!wasRevoked) {
-        std::string localDir = GetLocalAppDataBaseDir();
-        if (!localDir.empty() && localDir != licDir) {
-            if (auto proof = tryFileSlot(localDir + "\\license.key")) {
-                outAuth.licensed = true;
-                outAuth.licenseKey = activeKey;
-                outProof = std::move(proof);
-                res.state = AuthProbeState::Licensed;
-                res.storageSaveBlockedWarning = !savedAny;
-                return res;
-            }
-        }
-    }
-    if (!wasRevoked) {
-        std::string regReceipt;
-        if (ReadRegCr1mStringW(L"LicenseReceipt", regReceipt) && !regReceipt.empty()) {
-            if (auto proof = TryLoadOrActivateReceiptText(hb, regReceipt, "", licDir, licPath,
-                                                          true, activeKey, wasRevoked, mismatchCandidateKey)) {
-                outAuth.licensed = true;
-                outAuth.licenseKey = activeKey;
-                outProof = std::move(proof);
-                res.state = AuthProbeState::Licensed;
-                return res;
-            }
-        }
-    }
-    if (!wasRevoked) {
-        std::string progDir = GetProgramDataBaseDir();
-        if (!progDir.empty() && progDir != licDir) {
-            if (auto proof = tryFileSlot(progDir + "\\license.key")) {
-                outAuth.licensed = true;
-                outAuth.licenseKey = activeKey;
-                outProof = std::move(proof);
-                res.state = AuthProbeState::Licensed;
-                res.storageSaveBlockedWarning = !savedAny;
-                return res;
-            }
-        }
-    }
-    if (!wasRevoked) {
-        std::string keyCandidates[2] = { GetExeDirA() + "\\license.key", "license.key" };
-        for (const auto& kp : keyCandidates) {
-            if (kp == licPath) continue;
-            if (auto proof = tryFileSlot(kp)) {
-                outAuth.licensed = true;
-                outAuth.licenseKey = activeKey;
-                outProof = std::move(proof);
-                res.state = AuthProbeState::Licensed;
-                res.storageSaveBlockedWarning = !savedAny;
-                return res;
-            }
-            if (wasRevoked) break;
-        }
-    }
-
-    if (!wasRevoked && !mismatchCandidateKey.empty()) {
-        std::optional<AuthProof> reboundProof;
-        ActivateStatus st = ActivateLicenseKeyOnline(hb, mismatchCandidateKey, licDir, licPath,
-                                                     activeKey, reboundProof, &savedAny);
-        if (st == ActivateStatus::Ok && reboundProof) {
+        if (st == ActivateStatus::Ok && leaseProof) {
+            bool savedAny = SavePaidLicenseKeyAllSlots(savedKey);
+            ClearRevocationTombstone(licDir);
             outAuth.licensed = true;
-            outAuth.licenseKey = activeKey;
-            outProof = std::move(reboundProof);
+            outAuth.paidSeatEpoch = leaseResp.seatEpoch;
+            outAuth.paidLeaseTtlSec = leaseResp.ttlSec;
+            outAuth.paidHeartbeatSec = leaseResp.heartbeatSec;
+            outProof = std::move(leaseProof);
             res.state = AuthProbeState::Licensed;
             res.storageSaveBlockedWarning = !savedAny;
             return res;
         }
-        if (st == ActivateStatus::Revoked) {
-            wasRevoked = true;
-            DeleteLicenseReceiptAllSlots();
-        } else if (st == ActivateStatus::NetworkError || st == ActivateStatus::ServerError ||
-                   st == ActivateStatus::RateLimited) {
-            // Preserve local receipt so user does not lose their key when temporarily offline
-            res.state = (st == ActivateStatus::RateLimited)
-                ? AuthProbeState::TrialRateLimited
-                : ((st == ActivateStatus::ServerError) ? AuthProbeState::TrialServerError : AuthProbeState::TrialOffline);
+        if (st == ActivateStatus::Revoked && leaseResp.signatureVerified) {
+            // Only wipe saved keys on RSA-2048 verified revocation!
+            DeleteLicenseReceiptAllSlots(savedSourcePath);
+            res.state = AuthProbeState::LicenseRevoked;
+            return res;
+        }
+        if (st == ActivateStatus::SwitchCooldown) {
+            // Preserve saved key; NEVER fall back to Trial when user owns a paid key
+            outAuth.cooldownRetryAfterSec = leaseResp.retryAfterSec;
+            res.cooldownRetryAfterSec = leaseResp.retryAfterSec;
+            res.state = AuthProbeState::PaidCooldown;
+            return res;
+        }
+        if (st == ActivateStatus::TransfersLocked) {
+            res.state = AuthProbeState::PaidTransfersLocked;
+            return res;
+        }
+        if (st == ActivateStatus::NotFound) {
+            // Key does not exist on this server (e.g. staging key on prod or invalid key):
+            // fall through to Free Test Drive instead of trapping in PaidOffline.
+            outAuth.hasSavedPaidKey = false;
+            outAuth.licenseKey.clear();
+        } else {
+            // Offline / 5xx / 429 / transient network error: NEVER wipe saved key!
+            // Only an RSA-2048 signed "revoked" verdict above may delete local saved license slots.
+            res.state = AuthProbeState::PaidOffline;
             return res;
         }
     }
 
-    if (!wasRevoked) {
-        std::string tombKey, tombVerdict;
-        if (LoadAnyLocalRevocationTombstone(licDir, hb, tombKey, tombVerdict)) {
-            wasRevoked = true;
-        }
-    }
-
-    if (!pendingSpooferKey.empty()) {
-        res.pendingPortableSpooferKey = true;
-        res.portableRawKey = pendingSpooferKey;
-    }
-
-    if (wasRevoked) {
-        res.state = AuthProbeState::LicenseRevoked;
-        return res;
-    }
+    // 3. No saved paid key -> Free 15 minute Test Drive (keeps strict hardware + IP anti abuse isolated)
+    HwidBundle hb = ComputeHwidBundle();
+    outAuth.hb = hb;
+    outAuth.trialKeyId = (hb.coreId.size() >= 8) ? hb.coreId : hb.physTrialId;
 
     bool spoofBlocked = hb.spoof.hasTrialBlockFlag();
     ServerTrialStatus srvTrial = QueryServerTrialPeek(hb);
@@ -1768,9 +1933,9 @@ AuthProbeResult ProbeAuthAndTrialStatus(AuthSession& outAuth,
     return res;
 }
 
-UiActivateOutcome ActivateLicenseKeyFromUi(const HwidBundle& hb,
+UiActivateOutcome ActivateLicenseKeyFromUi(const HwidBundle& /*hb*/,
                                            const std::string& rawInput,
-                                           bool spooferConfirmed,
+                                           bool /*spooferConfirmed*/,
                                            AuthSession& ioAuth,
                                            std::optional<AuthProof>& outProof,
                                            ActivateStatus& outErr,
@@ -1782,21 +1947,35 @@ UiActivateOutcome ActivateLicenseKeyFromUi(const HwidBundle& hb,
         outErr = ActivateStatus::InvalidFormat;
         return UiActivateOutcome::Error;
     }
-    if (hb.spoof.hasPurchaseWarning() && !spooferConfirmed) {
-        return UiActivateOutcome::NeedsSpooferConfirm;
+
+    if (!ioAuth.identity.isValid()) {
+        if (!LoadOrCreateInstallIdentity(ioAuth.identity)) {
+            outErr = ActivateStatus::ServerError;
+            return UiActivateOutcome::Error;
+        }
+        ioAuth.installId = ioAuth.identity.installId;
     }
-    std::string licDir = GetAppDataBaseDir();
-    std::string licPath = licDir + "\\license.key";
-    std::string activeKey;
+
+    OnlineLeaseResponse leaseResp{};
     std::optional<AuthProof> proof;
-    ActivateStatus st = ActivateLicenseKeyOnline(hb, normKey, licDir, licPath, activeKey, proof, outSavedAny);
+    ActivateStatus st = CheckOnlineSeat(ioAuth.identity, normKey, leaseResp, proof);
     if (st == ActivateStatus::Ok && proof) {
+        bool savedAny = SavePaidLicenseKeyAllSlots(normKey);
+        if (outSavedAny) *outSavedAny = savedAny;
+        ClearRevocationTombstone(GetAppDataBaseDir());
         ioAuth.licensed = true;
         ioAuth.trialActive = false;
-        ioAuth.licenseKey = activeKey;
+        ioAuth.hasSavedPaidKey = true;
+        ioAuth.licenseKey = normKey;
+        ioAuth.paidSeatEpoch = leaseResp.seatEpoch;
+        ioAuth.paidLeaseTtlSec = leaseResp.ttlSec;
+        ioAuth.paidHeartbeatSec = leaseResp.heartbeatSec;
+        ioAuth.cooldownRetryAfterSec = 0;
         outProof = std::move(proof);
         return UiActivateOutcome::Ok;
     }
+
+    ioAuth.cooldownRetryAfterSec = leaseResp.retryAfterSec;
     outErr = st;
     return UiActivateOutcome::Error;
 }
@@ -1806,125 +1985,101 @@ std::optional<AuthProof> EnsureAuthOrTrial(bool nonInteractive, AuthSession& out
                                            const std::string& trialStoreHint,
                                            HANDLE* singleInstMutex) {
     outAuth = AuthSession{};
-    HwidBundle hb = ComputeHwidBundle();
-    outAuth.hb = hb;
-    outAuth.trialKeyId = (hb.coreId.size() >= 8) ? hb.coreId : hb.physTrialId;
+    LoadOrCreateInstallIdentity(outAuth.identity);
+    outAuth.installId = outAuth.identity.installId;
 
     std::string licDir = GetAppDataBaseDir();
     std::string licPath = licDir + "\\license.key";
 
-    std::string activeKey;
-    std::string mismatchCandidateKey;
-    bool wasRevoked = false;
+    std::string savedKey;
+    std::string savedSourcePath;
+    bool enterPaidKeyPrompt = false;
+    bool savedKeyWasRevoked = false;
 
-    auto tryFileSlot = [&](const std::string& p) -> std::optional<AuthProof> {
-        if (p.empty()) return std::nullopt;
-        return TryLoadOrActivateKeyFile(hb, p, licDir, licPath, nonInteractive,
-                                        activeKey, wasRevoked, mismatchCandidateKey);
-    };
-
-    // Search all 4 redundant persistence slots + portable exe/working directory
-    if (auto proof = tryFileSlot(licPath)) {
-        outAuth.licensed = true;
-        outAuth.licenseKey = activeKey;
-        return proof;
-    }
-    if (!wasRevoked) {
-        std::string localDir = GetLocalAppDataBaseDir();
-        if (!localDir.empty() && localDir != licDir) {
-            if (auto proof = tryFileSlot(localDir + "\\license.key")) {
-                outAuth.licensed = true;
-                outAuth.licenseKey = activeKey;
-                return proof;
-            }
-        }
-    }
-    if (!wasRevoked) {
-        std::string regReceipt;
-        if (ReadRegCr1mStringW(L"LicenseReceipt", regReceipt) && !regReceipt.empty()) {
-            if (auto proof = TryLoadOrActivateReceiptText(hb, regReceipt, "", licDir, licPath,
-                                                          nonInteractive, activeKey, wasRevoked, mismatchCandidateKey)) {
-                outAuth.licensed = true;
-                outAuth.licenseKey = activeKey;
-                return proof;
-            }
-        }
-    }
-    if (!wasRevoked) {
-        std::string progDir = GetProgramDataBaseDir();
-        if (!progDir.empty() && progDir != licDir) {
-            if (auto proof = tryFileSlot(progDir + "\\license.key")) {
-                outAuth.licensed = true;
-                outAuth.licenseKey = activeKey;
-                return proof;
-            }
-        }
-    }
-    if (!wasRevoked) {
-        std::string keyCandidates[2] = { GetExeDirA() + "\\license.key", "license.key" };
-        for (const auto& kp : keyCandidates) {
-            if (kp == licPath) continue;
-            if (auto proof = tryFileSlot(kp)) {
-                outAuth.licensed = true;
-                outAuth.licenseKey = activeKey;
-                return proof;
-            }
-            if (wasRevoked) break;
-        }
-    }
-
-    // Auto-heal genuine RSA receipts whose hardware fingerprint shifted (admin HWID reset, GPU switch, or CPU/BIOS upgrade)
-    if (!wasRevoked && !mismatchCandidateKey.empty()) {
-        SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
-        ConPrint(TR("  [*] Hardware profile changed — verifying automatic license rebind with cr1m.net...\n",
-                    "  [*] \xD0\x9F\xD1\x80\xD0\xBE\xD1\x84\xD0\xB8\xD0\xBB\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBE\xD1\x80\xD1\x83\xD0\xB4\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB8\xD1\x8F \xD0\xB8\xD0\xB7\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xBB\xD1\x81\xD1\x8F \xE2\x80\x94 \xD0\xBF\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB0 \xD0\xB0\xD0\xB2\xD1\x82\xD0\xBE-\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD1\x8F\xD0\xB7\xD0\xBA\xD0\xB8 \xD1\x81 cr1m.net...\n"));
-        SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
-        std::optional<AuthProof> reboundProof;
-        ActivateStatus st = ActivateLicenseKeyOnline(hb, mismatchCandidateKey, licDir, licPath, activeKey, reboundProof);
-        if (st == ActivateStatus::Ok && reboundProof) {
-            SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-            ConPrint(TR("  [OK] License automatically refreshed for this PC!\n\n",
-                        "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xB2\xD1\x82\xD0\xBE\xD0\xBC\xD0\xB0\xD1\x82\xD0\xB8\xD1\x87\xD0\xB5\xD1\x81\xD0\xBA\xD0\xB8 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB0 \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x8D\xD1\x82\xD0\xBE\xD0\xB3\xD0\xBE \xD0\x9F\xD0\x9A!\n\n"));
-            SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+    if (FindSavedLicenseKeyAllSlots(savedKey, &savedSourcePath)) {
+        outAuth.hasSavedPaidKey = true;
+        outAuth.licenseKey = savedKey;
+        OnlineLeaseResponse leaseResp{};
+        std::optional<AuthProof> leaseProof;
+        ActivateStatus st = CheckOnlineSeat(outAuth.identity, savedKey, leaseResp, leaseProof);
+        if (st == ActivateStatus::Ok && leaseProof) {
+            SavePaidLicenseKeyAllSlots(savedKey);
+            ClearRevocationTombstone(licDir);
             outAuth.licensed = true;
-            outAuth.licenseKey = activeKey;
-            return reboundProof;
+            outAuth.paidSeatEpoch = leaseResp.seatEpoch;
+            outAuth.paidLeaseTtlSec = leaseResp.ttlSec;
+            outAuth.paidHeartbeatSec = leaseResp.heartbeatSec;
+            return leaseProof;
         }
-        if (st == ActivateStatus::Revoked) {
-            wasRevoked = true;
-            DeleteLicenseReceiptAllSlots();
+        if (st == ActivateStatus::Revoked && leaseResp.signatureVerified) {
+            enterPaidKeyPrompt = true;
+            savedKeyWasRevoked = true;
+            outAuth.hasSavedPaidKey = false;
+            outAuth.licenseKey.clear();
+            DeleteLicenseReceiptAllSlots(savedSourcePath);
             PrintActivationError(st);
-        } else if (st == ActivateStatus::NetworkError || st == ActivateStatus::ServerError || st == ActivateStatus::RateLimited) {
-            // Preserve local receipt so the user can reconnect without losing their key
-            PrintActivationError(st);
-            if (nonInteractive) return std::nullopt;
         } else {
+            // Preserve saved paid key on cooldown/lock/offline/5xx/unsigned 404 — never fall back to Trial!
             PrintActivationError(st);
+            if (st == ActivateStatus::SwitchCooldown && leaseResp.retryAfterSec > 0) {
+                uint64_t hrs = leaseResp.retryAfterSec / 3600ULL;
+                uint64_t mins = (leaseResp.retryAfterSec % 3600ULL + 59ULL) / 60ULL;
+                if (mins == 60ULL) { ++hrs; mins = 0; }
+                ConPrint("      (" + std::to_string(hrs) + "h " + std::to_string(mins) +
+                         "m remaining before switch is allowed)\n");
+            }
+            if (nonInteractive) return std::nullopt;
+            enterPaidKeyPrompt = true; // Enter retry / replacement key prompt without entering Test Drive
         }
     }
 
-    // Check persisted RSA-2048 revocation/transfer tombstone even after local license slots were wiped
-    if (!wasRevoked) {
-        std::string tombKey, tombVerdict;
-        if (LoadAnyLocalRevocationTombstone(licDir, hb, tombKey, tombVerdict)) {
-            wasRevoked = true;
-            PrintRevocationBlockMessage(tombVerdict);
-        }
-    }
-
-    // If a previously saved license was revoked/transferred, allow entering a replacement key (block Test Drive)
-    if (wasRevoked) {
+    if (enterPaidKeyPrompt) {
         if (nonInteractive) return std::nullopt;
-        ConPrint(TR("  You can paste a new CR1M-XXXX-XXXX-XXXX license key below, or type EXIT.\n",
-                    "  \xD0\x92\xD1\x8B \xD0\xBC\xD0\xBE\xD0\xB6\xD0\xB5\xD1\x82\xD0\xB5 \xD0\xB2\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBD\xD0\xBE\xD0\xB2\xD1\x8B\xD0\xB9 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 CR1M-XXXX-XXXX-XXXX \xD0\xBD\xD0\xB8\xD0\xB6\xD0\xB5 \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD0\xB2\xD0\xB5\xD1\x81\xD1\x82\xD0\xB8 EXIT.\n"));
+        if (outAuth.hasSavedPaidKey && !savedKeyWasRevoked) {
+            ConPrint(TR("  Press ENTER or type R to retry your saved key, paste a replacement CR1M-XXXX-XXXX-XXXX key, or type EXIT.\n",
+                        "  \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 ENTER \xD0\xB8\xD0\xBB\xD0\xB8 R \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBF\xD0\xBE\xD0\xB2\xD1\x82\xD0\xBE\xD1\x80\xD0\xB0, \xD0\xB2\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xBD\xD0\xBE\xD0\xB2\xD1\x8B\xD0\xB9 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xB8\xD0\xBB\xD0\xB8 EXIT.\n"));
+        } else {
+            ConPrint(TR("  You can paste a CR1M-XXXX-XXXX-XXXX license key below, or type EXIT.\n",
+                        "  \xD0\x92\xD1\x8B \xD0\xBC\xD0\xBE\xD0\xB6\xD0\xB5\xD1\x82\xD0\xB5 \xD0\xB2\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 CR1M-XXXX-XXXX-XXXX \xD0\xBD\xD0\xB8\xD0\xB6\xD0\xB5 \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD0\xB2\xD0\xB5\xD1\x81\xD1\x82\xD0\xB8 EXIT.\n"));
+        }
         for (;;) {
-            ConPrint(TR("\n  Paste your CR1M-XXXX-XXXX-XXXX License Key (or type EXIT): ",
-                        "\n  \xD0\x92\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 CR1M-XXXX-XXXX-XXXX (\xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD0\xB2\xD0\xB5\xD0\xB4\xD0\xB8\xD1\x82\xD0\xB5 EXIT): "));
+            if (outAuth.hasSavedPaidKey && !savedKeyWasRevoked) {
+                ConPrint(TR("\n  Press ENTER to retry saved key, paste CR1M-XXXX-XXXX-XXXX, or type EXIT: ",
+                            "\n  ENTER \xE2\x80\x94 \xD0\xBF\xD0\xBE\xD0\xB2\xD1\x82\xD0\xBE\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C \xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD1\x91\xD0\xBD\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87, \xD0\xB2\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 CR1M-XXXX-XXXX-XXXX \xD0\xB8\xD0\xBB\xD0\xB8 EXIT: "));
+            } else {
+                ConPrint(TR("\n  Paste your CR1M-XXXX-XXXX-XXXX License Key (or type EXIT): ",
+                            "\n  \xD0\x92\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 CR1M-XXXX-XXXX-XXXX (\xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xB2\xD0\xB2\xD0\xB5\xD0\xB4\xD0\xB8\xD1\x82\xD0\xB5 EXIT): "));
+            }
             std::string inKey;
             if (!std::getline(std::cin, inKey)) return std::nullopt;
             std::string trimmed = Trim(inKey);
-            if (trimmed.empty()) continue;
             std::string up = ToUpperAscii(trimmed);
+            if (outAuth.hasSavedPaidKey && !savedKeyWasRevoked &&
+                (trimmed.empty() || up == "R" || up == "RETRY")) {
+                ConPrint(TR("  [*] Retrying saved license seat online...\n",
+                            "  [*] \xD0\x9F\xD0\xBE\xD0\xB2\xD1\x82\xD0\xBE\xD1\x80\xD0\xBD\xD0\xB0\xD1\x8F \xD0\xBF\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB0 \xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD1\x91\xD0\xBD\xD0\xBD\xD0\xBE\xD0\xB3\xD0\xBE \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB0...\n"));
+                OnlineLeaseResponse retryResp{};
+                std::optional<AuthProof> retryProof;
+                ActivateStatus rst = CheckOnlineSeat(outAuth.identity, savedKey, retryResp, retryProof);
+                if (rst == ActivateStatus::Ok && retryProof) {
+                    SavePaidLicenseKeyAllSlots(savedKey);
+                    ClearRevocationTombstone(licDir);
+                    outAuth.licensed = true;
+                    outAuth.paidSeatEpoch = retryResp.seatEpoch;
+                    outAuth.paidLeaseTtlSec = retryResp.ttlSec;
+                    outAuth.paidHeartbeatSec = retryResp.heartbeatSec;
+                    return retryProof;
+                }
+                if (rst == ActivateStatus::Revoked && retryResp.signatureVerified) {
+                    savedKeyWasRevoked = true;
+                    outAuth.hasSavedPaidKey = false;
+                    outAuth.licenseKey.clear();
+                    DeleteLicenseReceiptAllSlots(savedSourcePath);
+                }
+                PrintActivationError(rst);
+                continue;
+            }
+            if (trimmed.empty()) continue;
             if (up == "EXIT" || trimmed == "\xD0\x92\xD0\xAB\xD0\xA5\xD0\x9E\xD0\x94" ||
                 trimmed == "\xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4") {
                 return std::nullopt;
@@ -1934,23 +2089,29 @@ std::optional<AuthProof> EnsureAuthOrTrial(bool nonInteractive, AuthSession& out
                 PrintActivationError(ActivateStatus::InvalidFormat);
                 continue;
             }
-            if (!ConfirmSpooferBeforeBind(hb, nonInteractive)) continue;
-            ConPrint(TR("  [*] Activating license key online...\n",
-                        "  [*] \xD0\x90\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB0\xD1\x86\xD0\xB8\xD1\x8F \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD...\n"));
+            ConPrint(TR("  [*] Verifying license seat online...\n",
+                        "  [*] \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD...\n"));
+            std::string activeKey;
             std::optional<AuthProof> proof;
-            ActivateStatus st = ActivateLicenseKeyOnline(hb, normKey, licDir, licPath, activeKey, proof);
+            ActivateStatus st = ActivateLicenseKeyOnline(outAuth.hb, normKey, licDir, licPath, activeKey, proof);
             if (st == ActivateStatus::Ok && proof) {
                 SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-                ConPrint(TR("  [OK] License activated & bound to this PC! Future launches work offline.\n\n",
-                            "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xB8 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD1\x8F\xD0\xB7\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBA \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC\xD1\x83 \xD0\x9F\xD0\x9A! \xD0\x94\xD0\xB0\xD0\xBB\xD1\x8C\xD1\x88\xD0\xB5 \xD1\x80\xD0\xB0\xD0\xB1\xD0\xBE\xD1\x82\xD0\xB0\xD0\xB5\xD1\x82 \xD0\xBE\xD1\x84\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD.\n\n"));
+                ConPrint(TR("  [OK] License activated on this PC (hardware free online seat)!\n\n",
+                            "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBD\xD0\xB0 \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC \xD0\x9F\xD0\x9A!\n\n"));
                 SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
                 outAuth.licensed = true;
+                outAuth.hasSavedPaidKey = true;
                 outAuth.licenseKey = activeKey;
                 return proof;
             }
             PrintActivationError(st);
         }
     }
+
+    HwidBundle hb = ComputeHwidBundle();
+    outAuth.hb = hb;
+    outAuth.trialKeyId = (hb.coreId.size() >= 8) ? hb.coreId : hb.physTrialId;
+    std::string activeKey;
 
     bool spoofBlocked = hb.spoof.hasTrialBlockFlag();
     // Read-only peek (0 D1 writes) until the user chooses Test Drive and patches succeed
@@ -2014,18 +2175,18 @@ std::optional<AuthProof> EnsureAuthOrTrial(bool nonInteractive, AuthSession& out
                     PrintActivationError(ActivateStatus::InvalidFormat);
                     continue;
                 }
-                if (!ConfirmSpooferBeforeBind(hb, nonInteractive)) continue;
 
-                ConPrint(TR("  [*] Activating license key online...\n",
-                            "  [*] \xD0\x90\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB0\xD1\x86\xD0\xB8\xD1\x8F \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD...\n"));
+                ConPrint(TR("  [*] Verifying license seat online...\n",
+                            "  [*] \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD...\n"));
                 std::optional<AuthProof> proof;
                 ActivateStatus st = ActivateLicenseKeyOnline(hb, normKey, licDir, licPath, activeKey, proof);
                 if (st == ActivateStatus::Ok && proof) {
                     SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-                    ConPrint(TR("  [OK] License activated & bound to this PC! Future launches work offline.\n\n",
-                                "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xB8 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD1\x8F\xD0\xB7\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBA \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC\xD1\x83 \xD0\x9F\xD0\x9A! \xD0\x94\xD0\xB0\xD0\xBB\xD1\x8C\xD1\x88\xD0\xB5 \xD1\x80\xD0\xB0\xD0\xB1\xD0\xBE\xD1\x82\xD0\xB0\xD0\xB5\xD1\x82 \xD0\xBE\xD1\x84\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD.\n\n"));
+                    ConPrint(TR("  [OK] License activated on this PC (hardware free online seat)!\n\n",
+                                "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBD\xD0\xB0 \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC \xD0\x9F\xD0\x9A!\n\n"));
                     SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
                     outAuth.licensed = true;
+                    outAuth.hasSavedPaidKey = true;
                     outAuth.licenseKey = activeKey;
                     return proof;
                 }
@@ -2209,18 +2370,18 @@ std::optional<AuthProof> EnsureAuthOrTrial(bool nonInteractive, AuthSession& out
             PrintActivationError(ActivateStatus::InvalidFormat);
             continue;
         }
-        if (!ConfirmSpooferBeforeBind(hb, nonInteractive)) continue;
 
-        ConPrint(TR("  [*] Activating license key online...\n",
-                    "  [*] \xD0\x90\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB0\xD1\x86\xD0\xB8\xD1\x8F \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD...\n"));
+        ConPrint(TR("  [*] Verifying license seat online...\n",
+                    "  [*] \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD...\n"));
         std::optional<AuthProof> proof;
         ActivateStatus st = ActivateLicenseKeyOnline(hb, normKey, licDir, licPath, activeKey, proof);
         if (st == ActivateStatus::Ok && proof) {
             SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-            ConPrint(TR("  [OK] License activated & bound to this PC! Future launches work offline.\n\n",
-                        "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xB8 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD1\x8F\xD0\xB7\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBA \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC\xD1\x83 \xD0\x9F\xD0\x9A! \xD0\x94\xD0\xB0\xD0\xBB\xD1\x8C\xD1\x88\xD0\xB5 \xD1\x80\xD0\xB0\xD0\xB1\xD0\xBE\xD1\x82\xD0\xB0\xD0\xB5\xD1\x82 \xD0\xBE\xD1\x84\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD.\n\n"));
+            ConPrint(TR("  [OK] License activated on this PC (hardware free online seat)!\n\n",
+                        "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBD\xD0\xB0 \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC \xD0\x9F\xD0\x9A!\n\n"));
             SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
             outAuth.licensed = true;
+            outAuth.hasSavedPaidKey = true;
             outAuth.licenseKey = activeKey;
             return proof;
         }

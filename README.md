@@ -27,7 +27,7 @@
 | :--- | :--- |
 | **Supported Editions** | Microsoft Store / Xbox App (`x64`), Steam (`x86`), and Wargaming Game Center (`x86`) from one single executable |
 | **Platform** | Windows 10 and Windows 11 (`x64`) |
-| **Core Improvements** | Smooth VRR safe frame pacing (up to `154 FPS`), crisp 1:1 mouse aim, reduced tank spotting stutters, automatic GPU/VRR setup |
+| **Core Improvements** | Display adaptive VRR safe frame pacing (up to `225 FPS`), crisp 1:1 mouse aim, reduced tank spotting stutters, live Windows VRR check & GPU control panel access |
 | **Try Before Buying** | Includes a **15 minute Free Test Drive** inside the exact same `CR1M Pro.exe` binary |
 | **Official Website** | **[https://cr1m.net](https://cr1m.net)** (buy or recover keys at **[https://cr1m.net/buy](https://cr1m.net/buy)**) |
 | **Desktop UI & System Tray** | Lightweight native Rust Direct2D companion window (Dark & Light modes) with 1 click preferred client launch from the Windows system tray and an optional hidden Advanced toggle for Classic CMD terminal view |
@@ -48,9 +48,9 @@ CR1M Pro Mod applies targeted runtime fixes to `wotblitz.exe` in memory to solve
 
 ## What the Mod Improves
 
-### 1. Smooth, Consistent Frame Pacing (Up to `154 FPS`)
+### 1. Smooth, Consistent Frame Pacing (Up to `225 FPS`)
 
-* **Adapts to Your Monitor:** Unlocks the engine framerate cleanly up to a VRR safe ceiling (`<= 154 FPS`) tuned to your display refresh rate.
+* **Adapts to Your Monitor:** Unlocks the engine framerate cleanly up to a permanently enforced VRR safe ceiling (`<= 225 FPS`) tuned to your active display refresh rate (e.g. `114 FPS` on `120 Hz`, `136 FPS` on `144 Hz`, `154 FPS` on `165 Hz`, `172 FPS` on `180 Hz`, `225 FPS` on `240+ Hz`) and automatically adapts live if you switch monitors or refresh rates.
 * **Eliminates Micro Stutter & Frame Spikes:** Replaces Blitz's coarse integer `Sleep()` timer loop with a high precision hybrid frame pacer that keeps frame times rock steady without wasting 100% CPU or starving Windows Desktop Window Manager (DWM).
 * **No Post Hitch Speedups:** Automatically re anchors timing after loading screens or Alt Tab pauses so you never get awkward catch up frame bursts.
 * **GPU & Windows Aware Display Pipeline:** Automatically chooses the cleanest DirectX 11 presentation path for your exact GPU and Windows version:
@@ -126,11 +126,12 @@ CR1M Pro Mod applies targeted runtime fixes to `wotblitz.exe` in memory to solve
 
 ---
 
-### 5. Offline Friendly Licensing, Safe Updates & 15 Minute Free Test Drive
+### 5. Hardware Free Online Seat Licensing, Safe Updates & 15 Minute Free Test Drive
 
 * **One Executable for Everything:** Use the same `CR1M Pro.exe` for the 15 minute Free Test Drive or lifetime licensed play. You can even paste a license key live mid session to unlock without restarting Blitz.
-* **Works Offline After Activation:** Uses an embedded RSA 2048 public key (zero private secrets in the app) to verify signed offline receipts stored across redundant self healing backups.
-* **Zero Lockout Hardware Binding:** Anchored on your CPU and motherboard SMBIOS (independent of GPU changes or hybrid laptop switching) so GPU upgrades or driver switches never lock out your license.
+* **Hardware Free DPAPI + ECDSA P-256 Identity:** Paid licenses never read motherboard, CPU, or GPU serials. Activation uses a local Windows DPAPI protected ECDSA P-256 installation identity paired with an embedded RSA 2048 public key (zero private secrets in the app) to verify signed `CR1M-LEASE-V1` session proofs.
+* **Unlimited PC Switches & Match Safe Leases:** 1 active Windows PC session at a time (unlimited lifetime PC switches; first move is instant, subsequent switches wait 24 hours). Active matches use a 360 second local lease with 120 second keep alive heartbeats and up to 15 minutes of HTTP `5xx` server outage grace so brief ISP hiccups never drop FPS mid match.
+* **Seamless Legacy Migration:** Existing `v2.6` / `v2.7` buyers upgrading to `v2.8` migrate silently from their saved `CR1M-V2` receipt across all 4 slots with zero popups or retyping.
 * **Safe Test Drive Protection:** Checks game signatures strictly read only before touching memory or starting your trial timer, so an unsupported game update consumes `0` trial minutes.
 * **One Key Signed Updates (`U` + `ENTER`):** Checks for official releases silently in the background with zero startup delay. When you confirm an update, it verifies the RSA 2048 signature, PE64 header, and Windows CNG `SHA-256` hash before swapping the executable atomically (no batch or PowerShell scripts).
 
@@ -158,7 +159,7 @@ CR1M Pro Mod applies targeted runtime fixes to `wotblitz.exe` in memory to solve
 | :--- | :--- |
 | `--gui` / `--cli` / `--noprompt` | Force Modern Desktop UI, Classic CMD terminal mode, or silent unattended CLI execution |
 | `--start-minimized` / `--quick-launch` | Start directly in the Windows system tray, or trigger immediate 1 click preferred launch |
-| `--no-ota` / `--version` | Skip background update check, or print version (`CR1M Pro Mod v2.7.0`) |
+| `--no-ota` / `--version` | Skip background update check, or print version (`CR1M Pro Mod v2.8.1`) |
 | `U` + `ENTER` *(Classic CMD)* | Download and install a verified official update in place when available |
 | `R` / `F` / `O` / `G` *(Classic CMD)* | Clean relaunch (`R`), AMD DX11 Flip toggle (`F`), GPU control panel (`O`), or switch back to Modern Desktop UI (`G`) |
 
@@ -168,10 +169,10 @@ Place `config.txt` next to `CR1M Pro.exe` (or inside `%APPDATA%\CR1M_Pro_Mod\`) 
 
 | Option | Values | What It Controls |
 | :--- | :--- | :--- |
-| `TargetFPS` | `AUTO` (default) or `30`..`154` | Automatically matches your monitor's VRR safe ceiling (`<= 154 FPS`) or sets a custom cap |
+| `TargetFPS` | `AUTO` (default) or `30`..`225` | Automatically matches your monitor's smooth VRR safe ceiling (`<= 225 FPS`) or sets a lower custom cap |
 | `Store` | `AUTO`, `MSSTORE`, `STEAM`, `WGC` | Chooses which Blitz edition to target automatically |
 | `AutoEnableVRR` | `ASK` (default), `YES`, `NO` | Controls whether to prompt before enabling Windows VRR optimizations on VRR panels |
-| `Language` | `AUTO` (default), `EN`, `RU` | Console language (English or Russian) |
+| `Language` | `AUTO` (default), `EN`, `RU`, `FR`, `TR`, `AR`, `PL` | Interface and console language (auto detects region with English default on active VPN) |
 | `DisplayPipeline` | `AUTO` (default), `FLIP`, `OS_UPGRADE` | DirectX 11 presentation mode (`AUTO` picks the ideal path for your GPU and Windows build) |
 | `PacerMode` | `AUTO` (default), `HYBRID`, `SPIN` | Frame pacing mode (`AUTO` uses the low CPU hybrid timer + spin tail pacer) |
 | `Theme` | `AUTO` (default), `DARK`, `LIGHT` | Companion appearance (`AUTO` follows Windows Dark/Light mode automatically) |
@@ -185,13 +186,18 @@ Place `config.txt` next to `CR1M Pro.exe` (or inside `%APPDATA%\CR1M_Pro_Mod\`) 
 
 Click any version link to view full release notes, verification summaries, and official `SHA-256` checksums.
 
-### Latest: [`v2.7.0`](https://github.com/HashemGitHuubMaxxing/CR1M-Pro/releases/tag/v2.7.0) (December 25, 2026)
+### Latest: [`v2.8.1`](https://github.com/HashemGitHuubMaxxing/CR1M-Pro/releases/tag/v2.8.1) (December 31, 2026)
 
-* **Native Rust Direct2D Companion UI:** Introduced a calm, standalone `400×496` desktop companion built in pure Rust (`windows` Direct2D / DirectWrite, zero webviews or external DLLs) statically linked with the C++20 engine core into one single `CR1M Pro.exe`, featuring automatic Dark (Noir Liquid Chrome) & Light (Liquid Pearl Chrome) themes.
-* **System Tray & 1 Click Preferred Launch:** Star your preferred Blitz edition (`MS Store`, `Steam`, or `WGC`) once and launch immediately from the Windows system tray icon (`C1` crest with live emerald active indicator), complete with a custom rounded right click tray menu, non activating corner toasts, and instant switching to other installed editions without changing your saved default.
-* **Gear Settings Popover & Opt In Startup:** Configure Appearance, Language (EN/RU), Tray Left Click, Minimize on Close, strictly opt in Start with Windows (user visible Startup Folder `.lnk`, `Off` by default), Target FPS, DX11 Pipeline, Pacer Mode, Auto VRR, and a hidden **Classic CMD terminal** toggle inside Advanced (`Off` by default; `[G]` returns to Modern UI).
+* **Hardware Free Online Seat Licensing (DPAPI + ECDSA P-256 DPoP):** Replaced hardware bound paid licensing with hardware free Windows DPAPI + ECDSA P-256 online seat leasing (`/api/session/*`), RSA 2048 signed `CR1M-LEASE-V1` proofs, silent migration from legacy `CR1M-V2` receipts, 24 hour PC switch cooldown, and 360 second match safe leases with 15 minute HTTP `5xx` outage grace.
+* **Resizable Native Window & In App Support / Policy Center:** Upgraded the companion window to a native resizable borderless Win32 window (`WS_THICKFRAME | WS_MAXIMIZEBOX`, Snap Layouts, Maximize/Restore, saved geometry) and added a native scrollable **Support & Policies** view (`support@cr1m.net`, Terms, Privacy, Refund, Disclaimer).
+* **High FPS VRR Ceiling (`<= 225 FPS`) & Multi Monitor Refresh Guard:** Expanded the smooth VRR safe ceiling up to `225 FPS` on `240+ Hz` displays with `BattleCamera::UpdateRotation` quantization fixes and live monitor refresh tracking.
 
 ### Previous Releases
+
+* **[`v2.7.0`](https://github.com/HashemGitHuubMaxxing/CR1M-Pro/releases/tag/v2.7.0) (December 25, 2026):**
+  * **Native Rust Direct2D Companion UI:** Introduced a calm, standalone desktop companion built in pure Rust (`windows` Direct2D / DirectWrite, zero webviews or external DLLs) statically linked with the C++20 engine core into one single `CR1M Pro.exe`, featuring automatic Dark (Noir Liquid Chrome) & Light (Liquid Pearl Chrome) themes.
+  * **System Tray & 1 Click Preferred Launch:** Star your preferred Blitz edition (`MS Store`, `Steam`, or `WGC`) once and launch immediately from the Windows system tray icon (`C1` crest with live emerald active indicator), complete with a custom rounded right click tray menu, non activating corner toasts, and instant switching to other installed editions without changing your saved default.
+  * **Gear Settings Popover & Opt In Startup:** Configure Appearance, Language, Tray Left Click, Minimize on Close, strictly opt in Start with Windows (user visible Startup Folder `.lnk`, `Off` by default), Target FPS, DX11 Pipeline, Pacer Mode, Auto VRR, and a hidden **Classic CMD terminal** toggle inside Advanced (`Off` by default; `[G]` returns to Modern UI).
 
 * **[`v2.6.2`](https://github.com/HashemGitHuubMaxxing/CR1M-Pro/releases/tag/v2.6.2) (December 24, 2026):**
   * **Zero Patch Safety Check Before Trial Starts:** Verifies core FPS and Frame Pacer game signatures completely read only before writing a single byte to Blitz or starting your Free Test Drive clock. If a game update breaks compatibility, `0` bytes are modified and `0` trial minutes are used.
@@ -225,10 +231,11 @@ CR1M Pro Mod communicates with **only one HTTPS host (`https://cr1m.net`)**. The
 
 | Endpoint | When It Runs | Purpose & Data Sent |
 | :--- | :--- | :--- |
-| `POST /api/license/activate` | First time license activation only | Binds your license key using a one way `SHA-256` hardware hash (`src/auth/license.cpp`) |
-| `POST /api/license/status` | Background check when online | Lightweight fail open RSA 2048 signed license status check (offline play works without internet) |
+| `POST /api/session/check` | Startup / activation for paid keys | Verifies license key and binds/checks the hardware free ECDSA P-256 `installId` (`src/auth/license.cpp`) |
+| `POST /api/session/start`, `/heartbeat`, `/end` | Active Blitz sessions for paid keys | Acquires and refreshes RSA 2048 signed 360s play leases every 120s (`src/auth/trial_watchdog.cpp`) |
 | `POST /api/trial/start` & `/api/trial/sync` | Free Test Drive only (never called for paid keys) | Tracks remaining 15 minute Test Drive time using a one way `SHA-256` hardware hash (`src/auth/trial.cpp`) |
-| `GET /api/client/release` | Startup background check (skip with `--no-ota`) | Checks for a newer signed release; downloads `/releases/*.exe` only if you press `U` + `ENTER` |
+| `GET /api/geo` | Startup when Language is `AUTO` and no VPN is active | Lightweight country lookup for initial UI language selection (`src/core/app_controller.cpp`) |
+| `GET /api/client/release` | Startup background check (skip with `--no-ota`) | Checks for a newer signed release; downloads `/releases/*.exe` only when you confirm an update |
 | `GET /api/client/sigs` | Only if a Blitz update breaks a local signature | Fetches RSA 2048 signed signature hotfix rules |
 
 ### Local Files & Windows Registry Footprint
@@ -237,10 +244,10 @@ Zero hidden startup persistence, zero hidden files, zero `CLSID` keys, and zero 
 
 | Location | Purpose |
 | :--- | :--- |
-| `%APPDATA%\CR1M_Pro_Mod\` | Stores `license.key`, `ui_prefs.cfg`, `language.cfg`, `trial.state`, and cached signed hotfix rules |
+| `%APPDATA%\CR1M_Pro_Mod\` | Stores `license.key` (`CR1M-KEY-V3`), DPAPI sealed `install.id`, `ui_prefs.cfg`, `language.cfg`, `trial.state`, and cached signed hotfix rules |
 | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\CR1M Pro.lnk` | Created **only** if you explicitly enable **Start with Windows** in Gear Settings (removed immediately when turned off) |
-| `%LOCALAPPDATA%\CR1M_Pro_Mod\` & `%PROGRAMDATA%\CR1M_Pro_Mod\` | Redundant self healing backups of your offline `license.key` receipt |
-| `HKCU\Software\CR1MPro` | Redundant offline license backup, local trial state, and signed revocation tombstones |
+| `%LOCALAPPDATA%\CR1M_Pro_Mod\` & `%PROGRAMDATA%\CR1M_Pro_Mod\` | Redundant self healing backups of `license.key` and DPAPI sealed `install.id` |
+| `HKCU\Software\CR1MPro` | Redundant backups (`LicenseReceipt`, `InstallIdentity`), local trial state, and signed revocation tombstones |
 | `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` | Sets `GpuPreference=2` and `VRROptimizeEnable=1` (`SwapEffectUpgradeEnable` is written **only** on AMD + Windows 11 22H2+; never touched on NVIDIA; MPO / `OverlayTestMode` is never touched) |
 | `HKCU\System\GameConfigStore` | Disables Windows GameDVR capture overhead |
 | `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\...\EDID` | **Read only** lookup of primary monitor VRR hardware specs |
@@ -251,7 +258,7 @@ Zero hidden startup persistence, zero hidden files, zero `CLSID` keys, and zero 
 Because CR1M Pro Mod is an external native optimizer for `wotblitz.exe`, it uses standard Windows APIs that antivirus heuristics routinely inspect:
 
 * **Process & Memory APIs (`OpenProcess`, `NtSuspendProcess`, `VirtualAllocEx`, `WriteProcessMemory`):** Used strictly to pause `wotblitz.exe` for roughly `1 ms`, apply verified engine fixes, and allocate the strict 2 page W^X (`PAGE_READWRITE` + `PAGE_EXECUTE_READ`, zero `RWX`) frame pacer cave.
-* **Firmware Table Read (`GetSystemFirmwareTable('RSMB')`):** Read only SMBIOS lookup used solely to compute a local one way `SHA-256` hardware ID for license binding.
+* **Firmware Table Read (`GetSystemFirmwareTable('RSMB')`):** Read only SMBIOS lookup used strictly for the optional 15 minute Free Test Drive anti abuse check (never called for paid licenses).
 * **In Place Updater (`WinHttpReadData`, `MoveFileExW`, `CreateProcessW`):** Used strictly when you press `U` + `ENTER` to install an RSA 2048 and Windows CNG `SHA-256` verified update from `https://cr1m.net` (zero `cmd.exe`, `powershell.exe`, or batch scripts).
 
 > **EULA Notice:** CR1M Pro Mod is strictly focused on performance, frame pacing, and bug fixes with zero cheat functionality. However, modifying game memory at runtime may conflict with Wargaming's EULA. Use at your own discretion.
@@ -284,11 +291,12 @@ Then compare the output `SHA-256` against your downloaded file using `Get-FileHa
 ```text
 ui/src/
   main.rs            # Pure GUI entry point, CLI routing, single instance handoff
-  main_window.rs     # 400x496 Direct2D companion renderer, hit testing & Win32 message loop
+  main_window.rs     # Resizable Direct2D companion renderer, hit testing & Win32 message loop
   d2d.rs             # Direct2D / DirectWrite / WIC resource manager & vector icon primitives
   theme.rs           # Noir Liquid Chrome (Dark) & Liquid Pearl Chrome (Light) design tokens
   layout.rs          # Deterministic DIP layout geometry & multi monitor popup clamping
-  strings.rs         # Complete EN / RU localized UI string catalog
+  strings.rs         # Complete 6 language (EN/RU/FR/TR/AR/PL) localized UI string catalog
+  legal_docs.rs      # Embedded synchronized Support & Policies legal documents
   text_input.rs      # Custom Direct2D inline license key input with clipboard & selection
   tray.rs            # Windows NOTIFYICON_VERSION_4 system tray icon & click disambiguator
   tray_menu.rs       # Custom rounded Direct2D right click tray menu
@@ -302,13 +310,14 @@ include/cr1m/
   app_controller.hpp # Non blocking STA worker engine & state snapshot serializer
   cli_runner.hpp     # Legacy Classic CMD terminal mode (--cli / --noprompt / Advanced toggle)
   auth_proof.hpp     # Move only authorization capability token
+  install_identity.hpp # Hardware free Windows DPAPI + ECDSA P-256 DPoP identity
   win_runtime.hpp    # Win32 / NT process & memory helpers
   util.hpp           # UTF8/UTF16, JSON, atomic file I/O, hex & constant time helpers
-  i18n.hpp           # Auto detected EN/RU localization
+  i18n.hpp           # Auto detected 6 language localization
   config.hpp         # ui_prefs.cfg & config.txt persistence + opt in Startup .lnk helper
-  hwid.hpp           # Silicon fingerprint (CPUID/SMBIOS/DXGI) & spoofer audit
-  auth.hpp           # RSA 2048 receipt, status, hotfix manifest & signed OTA updater
-  trial.hpp          # 15 minute Free Test Drive & live rollback watchdog
+  hwid.hpp           # Silicon fingerprint (CPUID/SMBIOS/DXGI) & spoofer audit (Trial only)
+  auth.hpp           # Online DPoP seat session client, RSA 2048 lease verify & signed OTA updater
+  trial.hpp          # 15 minute Free Test Drive & Paid Online Lease watchdogs
   vrr.hpp            # Primary EDID VRR parser, GPU topology, DXGI/ADLX/NVAPI & GPU apps
   clients.hpp        # MS Store (x64), Steam (x86), and WGC (x86) discovery/launch
   aob.hpp            # Single read AOB scanner, PE/IAT structural & manifest rule parsers
@@ -317,7 +326,7 @@ include/cr1m/
 
 src/
   core/              # app_controller.cpp, c_api.cpp, cli_runner.cpp, win_runtime.cpp, util.cpp, i18n.cpp, config.cpp
-  auth/              # hwid.cpp, license.cpp, trial.cpp, trial_watchdog.cpp
+  auth/              # install_identity.cpp, hwid.cpp, license.cpp, trial.cpp, trial_watchdog.cpp
   platform/          # vrr.cpp, clients.cpp
   engine/            # aob.cpp, pacer.cpp, patcher_x64.cpp, patcher_x86.cpp
 ```

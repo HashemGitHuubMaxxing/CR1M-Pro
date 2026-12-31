@@ -91,6 +91,7 @@ struct PatchReport {
     bool aimOk = false;
     bool spottingOk = false;
     bool usedRemoteHotfix = false;
+    uint32_t appliedTargetFps = 0;
     std::string newerVersionAvailable;
 };
 

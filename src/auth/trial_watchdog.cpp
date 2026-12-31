@@ -5,6 +5,7 @@
 #include "cr1m/trial.hpp"
 #include "cr1m/aob.hpp"
 #include "cr1m/i18n.hpp"
+#include "cr1m/pacer.hpp"
 #include "cr1m/patcher.hpp"
 #include "cr1m/util.hpp"
 #include "cr1m/win_runtime.hpp"
@@ -42,6 +43,115 @@ std::atomic<bool>     gBgSyncOk{ false };
 std::atomic<bool>     gBgSyncExpired{ false };
 std::atomic<uint64_t> gBgSyncUsed{ 0 };
 
+// Paid online seat watchdog emergency & background heartbeat state
+ModSessionState* gPaidSess = nullptr;
+AuthSession*     gPaidAuth = nullptr;
+AuthProof*       gPaidProof = nullptr;
+volatile bool    gPaidWatchActive = false;
+
+std::atomic<bool>     gPaidHbInFlight{ false };
+std::atomic<bool>     gPaidHbHasResult{ false };
+std::atomic<uint64_t> gPaidHbGen{ 0 };
+CRITICAL_SECTION      gPaidHbResCs{};
+OnlineLeaseResponse   gPaidHbResult{};
+std::optional<AuthProof> gPaidHbProof;
+bool                  gPaidHbWasResync = false;
+uint64_t              gPaidHbResultGen = 0;
+
+struct BgPaidHbPayload {
+    InstallIdentity identity;
+    std::string     licenseKey;
+    std::string     sessionId;
+    std::string     nonce;
+    bool            resyncStart = false;
+    uint64_t        gen = 0;
+};
+
+DWORD WINAPI BgPaidHeartbeatThreadProc(LPVOID param) {
+    auto* payload = static_cast<BgPaidHbPayload*>(param);
+    if (payload) {
+        OnlineLeaseResponse resp{};
+        std::optional<AuthProof> newProof;
+        bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+        PersistentHttpsClient* cli = lockedHttp ? &gWatchHttp : nullptr;
+        if (payload->resyncStart) {
+            StartOnlineSession(payload->identity, payload->licenseKey, resp, newProof, cli);
+        } else {
+            resp = HeartbeatOnlineSession(payload->identity, payload->licenseKey,
+                                          payload->sessionId, payload->nonce, newProof,
+                                          cli, 3000, 4000);
+        }
+        if (lockedHttp) LeaveCriticalSection(&gHttpCs);
+
+        if (payload->gen == gPaidHbGen.load(std::memory_order_acquire)) {
+            if (gCtrlCsInit) EnterCriticalSection(&gPaidHbResCs);
+            bool publish = (payload->gen == gPaidHbGen.load(std::memory_order_acquire));
+            if (publish) {
+                gPaidHbResult = std::move(resp);
+                gPaidHbProof = std::move(newProof);
+                gPaidHbWasResync = payload->resyncStart;
+                gPaidHbResultGen = payload->gen;
+            }
+            if (gCtrlCsInit) LeaveCriticalSection(&gPaidHbResCs);
+            delete payload;
+            // Clear in-flight BEFORE exposing result so tick() can immediately trigger a 409 resync without racing.
+            gPaidHbInFlight.store(false, std::memory_order_release);
+            if (publish) {
+                gPaidHbHasResult.store(true, std::memory_order_release);
+            }
+            return 0;
+        }
+        delete payload;
+    }
+    gPaidHbInFlight.store(false, std::memory_order_release);
+    return 0;
+}
+
+bool TriggerAsyncPaidHeartbeat(const InstallIdentity& identity,
+                               const std::string& licenseKey,
+                               const std::string& sessionId,
+                               const std::string& nonce,
+                               bool resyncStart,
+                               uint64_t gen) {
+    bool expected = false;
+    if (!gPaidHbInFlight.compare_exchange_strong(expected, true)) return false;
+    auto* payload = new BgPaidHbPayload{ identity, licenseKey, sessionId, nonce, resyncStart, gen };
+    HANDLE ht = CreateThread(NULL, 0, BgPaidHeartbeatThreadProc, payload, 0, NULL);
+    if (ht) {
+        CloseHandle(ht);
+        return true;
+    }
+    delete payload;
+    gPaidHbInFlight.store(false, std::memory_order_release);
+    return false;
+}
+
+void RefreshCaveForPaidLive(const ModSessionState& sess, uint32_t targetFps, uint64_t qpcFreq) {
+    if (!sess.hProc || WaitForSingleObject(sess.hProc, 0) != WAIT_TIMEOUT) return;
+    if (sess.caveBase) {
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
+        uint64_t leaseQpc = static_cast<uint64_t>(nowQpc.QuadPart) + 25ULL * qpcFreq;
+        uint32_t zeroExp = 0u;
+        uint64_t ticks = (targetFps > 0 && qpcFreq > 0) ? ComputePacerTicksPerFrame(qpcFreq, targetFps) : 0ULL;
+        uint64_t spinMargin = (targetFps > 0 && qpcFreq > 0) ? ComputeAdaptiveSpinMarginTicks(qpcFreq, targetFps) : 0ULL;
+        uint32_t zeroSnap = 0u; // 0.0f
+        SIZE_T bw = 0;
+        WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &leaseQpc, 8, &bw);
+        WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x1C), &zeroExp, 4, &bw);
+        WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x04), &targetFps, 4, &bw);
+        WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x08), &ticks, 8, &bw);
+        if (spinMargin > 0) {
+            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x10), &spinMargin, 8, &bw);
+        }
+        WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x80), &zeroSnap, 4, &bw);
+    }
+    if (sess.fpsLimRva) {
+        SIZE_T bw = 0;
+        WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.baseAddr + sess.fpsLimRva), &targetFps, 4, &bw);
+    }
+}
+
 struct BgTrialSyncPayload {
     HwidBundle  hb;
     std::string sessionId;
@@ -64,8 +174,10 @@ DWORD WINAPI BgTrialSyncThreadProc(LPVOID param) {
         gBgSyncOk.store(st.networkOk, std::memory_order_relaxed);
         gBgSyncUsed.store(st.usedSeconds, std::memory_order_relaxed);
         gBgSyncExpired.store(st.expired, std::memory_order_relaxed);
-        gBgSyncHasResult.store(true, std::memory_order_release);
         delete payload;
+        gBgSyncInFlight.store(false, std::memory_order_release);
+        gBgSyncHasResult.store(true, std::memory_order_release);
+        return 0;
     }
     gBgSyncInFlight.store(false, std::memory_order_release);
     return 0;
@@ -84,39 +196,6 @@ void TriggerAsyncTrialSync(const HwidBundle& hb, const std::string& sessionId, u
     }
 }
 
-void UnlockCaveToUnlimitedLive(const ModSessionState& sess, uint32_t targetFps, uint64_t qpcFreq) {
-    if (!sess.hProc || WaitForSingleObject(sess.hProc, 0) != WAIT_TIMEOUT) return;
-    if (sess.caveBase) {
-        uint64_t zeroLease = 0ULL;
-        uint32_t zeroExp = 0u;
-        uint64_t ticks = (targetFps > 0 && qpcFreq > 0) ? (qpcFreq / targetFps) : 0ULL;
-        uint32_t zeroSnap = 0u; // 0.0f
-        SIZE_T bw = 0;
-        // 1. Disarm lease FIRST so no new frame can enter lb_lexp, then wait 20ms lock-free for any in-flight lb_lexp to exit.
-        WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &zeroLease, 8, &bw);
-        Sleep(20);
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x50), &zeroLease, 8, &bw);
-            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x1C), &zeroExp, 4, &bw);
-            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x04), &targetFps, 4, &bw);
-            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x08), &ticks, 8, &bw);
-            WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.caveBase + 0x80), &zeroSnap, 4, &bw);
-            uint32_t chkExp = 1u;
-            uint64_t chkTicks = 0ULL;
-            if (ReadMem(sess.hProc, sess.caveBase + 0x1C, &chkExp, 4) &&
-                ReadMem(sess.hProc, sess.caveBase + 0x08, &chkTicks, 8) &&
-                chkExp == 0u && (ticks == 0ULL || chkTicks == ticks)) {
-                break;
-            }
-            Sleep(20);
-        }
-    }
-    if (sess.fpsLimRva) {
-        SIZE_T bw = 0;
-        WriteProcessMemory(sess.hProc, reinterpret_cast<LPVOID>(sess.baseAddr + sess.fpsLimRva), &targetFps, 4, &bw);
-    }
-}
-
 } // namespace
 
 PersistentHttpsClient& GetWatchdogHttpClient() {
@@ -127,6 +206,7 @@ void InitWatchdogCtrlLock() {
     if (!gCtrlCsInit) {
         InitializeCriticalSection(&gCtrlCs);
         InitializeCriticalSection(&gHttpCs);
+        InitializeCriticalSection(&gPaidHbResCs);
         gCtrlCsInit = true;
     }
 }
@@ -207,9 +287,264 @@ void EmergencyRevertActiveTrialOnExit() {
         gWatchSess = nullptr;
         gWatchAuth = nullptr;
         gWatchProof = nullptr;
+    } else if (gPaidWatchActive && gPaidSess && gPaidAuth) {
+        if (gPaidProof) gPaidProof->revoke();
+        RevertModEffects(*gPaidSess, true);
+        if (!gPaidAuth->paidSessionId.empty() && !gPaidAuth->paidNextNonce.empty()) {
+            bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+            if (lockedHttp) {
+                EndOnlineSession(gPaidAuth->identity, gPaidAuth->licenseKey,
+                                 gPaidAuth->paidSessionId, gPaidAuth->paidNextNonce,
+                                 &gWatchHttp, 600, 700);
+                gWatchHttp.close();
+                LeaveCriticalSection(&gHttpCs);
+            } else {
+                EndOnlineSession(gPaidAuth->identity, gPaidAuth->licenseKey,
+                                 gPaidAuth->paidSessionId, gPaidAuth->paidNextNonce,
+                                 nullptr, 600, 700);
+            }
+            gPaidAuth->paidSessionId.clear();
+            gPaidAuth->paidNextNonce.clear();
+        }
+        gPaidWatchActive = false;
+    gPaidHbGen.fetch_add(1, std::memory_order_acq_rel);
+    gPaidHbHasResult.store(false, std::memory_order_release);
+        gPaidSess = nullptr;
+        gPaidAuth = nullptr;
+        gPaidProof = nullptr;
     }
     LeaveCriticalSection(&gCtrlCs);
     ReleaseHighResTimerPeriod();
+}
+
+uint64_t ComputePaidCaveLeaseQpc(uint64_t nowQpc, uint64_t qpcFreq, uint64_t localLeaseDeadlineQpc) {
+    if (qpcFreq == 0) qpcFreq = 1;
+    if (nowQpc >= localLeaseDeadlineQpc) return localLeaseDeadlineQpc;
+    uint64_t step = nowQpc + 25ULL * qpcFreq;
+    return (step < localLeaseDeadlineQpc) ? step : localLeaseDeadlineQpc;
+}
+
+void ApplyPaidLeaseHeartbeatSuccess(PaidLeaseDeadlineState& st, uint64_t nowQpc, uint64_t ttlSec) {
+    if (st.qpcFreq == 0) st.qpcFreq = 1;
+    uint64_t safeTtl = (ttlSec >= 30ULL && ttlSec <= 900ULL) ? ttlSec : 360ULL;
+    st.lastServerOkQpc = nowQpc;
+    st.localLeaseDeadlineQpc = nowQpc + safeTtl * st.qpcFreq;
+    st.consecutiveFailCount = 0;
+}
+
+void ApplyPaidLeaseServerOutageGrace(PaidLeaseDeadlineState& st, uint64_t nowQpc,
+                                     uint64_t graceStepSec, uint64_t maxOutageCapSec) {
+    if (st.qpcFreq == 0) st.qpcFreq = 1;
+    uint64_t capQpc = st.lastServerOkQpc + maxOutageCapSec * st.qpcFreq;
+    uint64_t candidate = nowQpc + graceStepSec * st.qpcFreq;
+    if (candidate > capQpc) candidate = capQpc;
+    if (candidate > st.localLeaseDeadlineQpc) {
+        st.localLeaseDeadlineQpc = candidate;
+    }
+}
+
+uint64_t ComputePaidLeaseRetryDelaySec(uint32_t consecutiveFailCount) {
+    if (consecutiveFailCount <= 1u) return 15ULL;
+    if (consecutiveFailCount == 2u) return 30ULL;
+    return 60ULL;
+}
+
+void PaidLeaseWatchdogController::start(AuthSession* auth, ModSessionState* sess,
+                                        AuthProof* proof, uint32_t targetFps) {
+    InitWatchdogCtrlLock();
+    stopAndRevert(true, false);
+    if (!auth || !sess || !proof) return;
+
+    LARGE_INTEGER qf{}, qn{};
+    QueryPerformanceFrequency(&qf);
+    QueryPerformanceCounter(&qn);
+    uint64_t freq = (qf.QuadPart > 0) ? static_cast<uint64_t>(qf.QuadPart) : 1ULL;
+    uint64_t nowQpc = static_cast<uint64_t>(qn.QuadPart);
+
+    uint64_t ttl = (auth->paidLeaseTtlSec >= 30ULL && auth->paidLeaseTtlSec <= 900ULL)
+        ? auth->paidLeaseTtlSec : 360ULL;
+    heartbeatIntervalSec_ = (auth->paidHeartbeatSec >= 15ULL && auth->paidHeartbeatSec <= 300ULL)
+        ? auth->paidHeartbeatSec : 120ULL;
+
+    deadline_ = PaidLeaseDeadlineState{};
+    deadline_.qpcFreq = freq;
+    ApplyPaidLeaseHeartbeatSuccess(deadline_, nowQpc, ttl);
+    nextHeartbeatQpc_ = nowQpc + heartbeatIntervalSec_ * freq;
+    lastCaveRenewQpc_ = 0;
+    triedNonceResync_ = false;
+    auth_ = auth;
+    sess_ = sess;
+    proof_ = proof;
+    targetFps_ = targetFps;
+    active_ = true;
+
+    EnterCriticalSection(&gCtrlCs);
+    gPaidHbGen.fetch_add(1, std::memory_order_acq_rel);
+    gPaidSess = sess_;
+    gPaidAuth = auth_;
+    gPaidProof = proof_;
+    gPaidHbHasResult.store(false, std::memory_order_release);
+    gPaidWatchActive = true;
+    LeaveCriticalSection(&gCtrlCs);
+
+    renewCaveLeaseNow();
+}
+
+void PaidLeaseWatchdogController::renewCaveLeaseNow() {
+    if (!active_ || !sess_ || !sess_->hProc || !sess_->caveBase) return;
+    if (WaitForSingleObject(sess_->hProc, 0) != WAIT_TIMEOUT) return;
+    LARGE_INTEGER qn{};
+    QueryPerformanceCounter(&qn);
+    uint64_t nowQpc = static_cast<uint64_t>(qn.QuadPart);
+    uint64_t caveLeaseQpc = ComputePaidCaveLeaseQpc(nowQpc, deadline_.qpcFreq, deadline_.localLeaseDeadlineQpc);
+    SIZE_T bw = 0;
+    WriteProcessMemory(sess_->hProc, reinterpret_cast<LPVOID>(sess_->caveBase + 0x50), &caveLeaseQpc, 8, &bw);
+    lastCaveRenewQpc_ = nowQpc;
+}
+
+PaidLeaseTickResult PaidLeaseWatchdogController::tick() {
+    PaidLeaseTickResult res{};
+    if (!active_ || !auth_ || !sess_) return res;
+    if (!sess_->hProc || WaitForSingleObject(sess_->hProc, 0) != WAIT_TIMEOUT) {
+        res.gameExited = true;
+        return res;
+    }
+
+    LARGE_INTEGER qn{};
+    QueryPerformanceCounter(&qn);
+    uint64_t nowQpc = static_cast<uint64_t>(qn.QuadPart);
+
+    // 1. Consume completed async heartbeat / resync response (generation-checked!)
+    const uint64_t curGen = gPaidHbGen.load(std::memory_order_acquire);
+    if (gPaidHbHasResult.exchange(false, std::memory_order_acquire)) {
+        OnlineLeaseResponse hb{};
+        std::optional<AuthProof> newProof;
+        bool wasResync = false;
+        uint64_t resGen = 0;
+        EnterCriticalSection(&gPaidHbResCs);
+        hb = std::move(gPaidHbResult);
+        newProof = std::move(gPaidHbProof);
+        wasResync = gPaidHbWasResync;
+        resGen = gPaidHbResultGen;
+        LeaveCriticalSection(&gPaidHbResCs);
+
+        bool staleResult = (resGen != curGen) ||
+                           (!wasResync && !hb.sessionId.empty() && hb.sessionId != auth_->paidSessionId);
+        if (!staleResult) {
+            if (hb.signatureVerified && hb.verdict == "active" && newProof) {
+                EnterCriticalSection(&gCtrlCs);
+                if (proof_) *proof_ = std::move(*newProof);
+                if (!hb.sessionId.empty()) auth_->paidSessionId = hb.sessionId;
+                if (!hb.nextNonce.empty()) auth_->paidNextNonce = hb.nextNonce;
+                auth_->paidSeatEpoch = hb.seatEpoch;
+                LeaveCriticalSection(&gCtrlCs);
+                if (hb.heartbeatSec >= 15ULL && hb.heartbeatSec <= 300ULL) {
+                    heartbeatIntervalSec_ = hb.heartbeatSec;
+                }
+                ApplyPaidLeaseHeartbeatSuccess(deadline_, nowQpc, hb.ttlSec);
+                nextHeartbeatQpc_ = nowQpc + heartbeatIntervalSec_ * deadline_.qpcFreq;
+                triedNonceResync_ = false;
+                renewCaveLeaseNow();
+            } else if (hb.signatureVerified && hb.verdict == "seat_superseded") {
+                res.superseded = true;
+                res.retryAfterSec = hb.retryAfterSec;
+                return res;
+            } else if (hb.signatureVerified && hb.verdict == "revoked") {
+                res.revoked = true;
+                return res;
+            } else if (wasResync && hb.httpCode == 403 && hb.errorCode == "SWITCH_COOLDOWN") {
+                res.superseded = true;
+                res.retryAfterSec = hb.retryAfterSec;
+                return res;
+            } else if (wasResync && hb.httpCode == 403 && hb.errorCode == "TRANSFERS_LOCKED") {
+                res.transfersLocked = true;
+                return res;
+            } else if (!wasResync && hb.httpCode == 409 && !triedNonceResync_) {
+                // Single clean re-sync via /api/session/start if a rare double-retry desynchronized the nonce
+                if (TriggerAsyncPaidHeartbeat(auth_->identity, auth_->licenseKey, "", "", true, curGen)) {
+                    triedNonceResync_ = true;
+                    nextHeartbeatQpc_ = nowQpc + 30ULL * deadline_.qpcFreq;
+                }
+            } else {
+                // Network drop or HTTP 5xx outage: keep playing within local deadline (+ bounded 5xx grace <= 15m)
+                ++deadline_.consecutiveFailCount;
+                if (hb.httpCode >= 500 && hb.httpCode < 600) {
+                    ApplyPaidLeaseServerOutageGrace(deadline_, nowQpc, 180ULL, 900ULL);
+                }
+                uint64_t retrySec = ComputePaidLeaseRetryDelaySec(deadline_.consecutiveFailCount);
+                nextHeartbeatQpc_ = nowQpc + retrySec * deadline_.qpcFreq;
+            }
+        }
+    }
+
+    // 2. Check monotonic QPC lease expiration (6m normal / 15m hard max during server 5xx)
+    if (nowQpc >= deadline_.localLeaseDeadlineQpc) {
+        res.offlineExpired = true;
+        return res;
+    }
+
+    // 3. Feed caveBase + 0x50 every ~5s
+    if (sess_->caveBase && (lastCaveRenewQpc_ == 0 || nowQpc >= lastCaveRenewQpc_ + 5ULL * deadline_.qpcFreq)) {
+        renewCaveLeaseNow();
+    }
+
+    // 4. Fire async warm-TLS heartbeat when scheduled
+    if (nowQpc >= nextHeartbeatQpc_ && !auth_->paidSessionId.empty() && !auth_->paidNextNonce.empty()) {
+        if (TriggerAsyncPaidHeartbeat(auth_->identity, auth_->licenseKey,
+                                      auth_->paidSessionId, auth_->paidNextNonce, false, curGen)) {
+            nextHeartbeatQpc_ = nowQpc + 30ULL * deadline_.qpcFreq;
+        }
+    }
+
+    return res;
+}
+
+void PaidLeaseWatchdogController::stopAndRevert(bool fastShutdown, bool sendEndSession) {
+    if (!active_) return;
+    InitWatchdogCtrlLock();
+    EnterCriticalSection(&gCtrlCs);
+    if (!active_) {
+        LeaveCriticalSection(&gCtrlCs);
+        return;
+    }
+
+    gPaidWatchActive = false;
+    gPaidHbGen.fetch_add(1, std::memory_order_acq_rel);
+    gPaidHbHasResult.store(false, std::memory_order_release);
+    if (sess_ && sess_->hProc && WaitForSingleObject(sess_->hProc, 0) == WAIT_TIMEOUT) {
+        RevertModEffects(*sess_, fastShutdown);
+    }
+    if (auth_) {
+        if (sendEndSession && !auth_->paidSessionId.empty() && !auth_->paidNextNonce.empty()) {
+            DWORD connMs = fastShutdown ? 600u : 1000u;
+            DWORD rwMs = fastShutdown ? 700u : 1200u;
+            bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+            if (lockedHttp) {
+                EndOnlineSession(auth_->identity, auth_->licenseKey,
+                                 auth_->paidSessionId, auth_->paidNextNonce,
+                                 &gWatchHttp, connMs, rwMs);
+                gWatchHttp.close();
+                LeaveCriticalSection(&gHttpCs);
+            } else {
+                EndOnlineSession(auth_->identity, auth_->licenseKey,
+                                 auth_->paidSessionId, auth_->paidNextNonce,
+                                 nullptr, connMs, rwMs);
+            }
+        }
+        // Always clear terminated session tokens so subsequent cleanup never sends a doomed /end
+        // after seat_superseded, revoked, or offline expiry.
+        auth_->paidSessionId.clear();
+        auth_->paidNextNonce.clear();
+    }
+
+    gPaidSess = nullptr;
+    gPaidAuth = nullptr;
+    gPaidProof = nullptr;
+    active_ = false;
+    auth_ = nullptr;
+    sess_ = nullptr;
+    proof_ = nullptr;
+    LeaveCriticalSection(&gCtrlCs);
 }
 
 void TrialWatchdogController::start(AuthSession* auth, ModSessionState* sess, AuthProof* proof, uint32_t targetFps) {
@@ -349,7 +684,8 @@ TrialTickResult TrialWatchdogController::tick() {
     return res;
 }
 
-bool TrialWatchdogController::upgradeLiveAfterActivation(const std::string& activeKey, AuthProof newProof) {
+bool TrialWatchdogController::upgradeLiveAfterActivation(const std::string& activeKey, AuthProof newProof,
+                                                         const OnlineLeaseResponse* liveLease) {
     if (!active_ || !auth_ || !sess_ || !proof_) return false;
 
     EnterCriticalSection(&gCtrlCs);
@@ -360,7 +696,8 @@ bool TrialWatchdogController::upgradeLiveAfterActivation(const std::string& acti
     gWatchProof = nullptr;
     LeaveCriticalSection(&gCtrlCs);
 
-    UnlockCaveToUnlimitedLive(*sess_, targetFps_, qpcFreq_);
+    // Keep caveBase + 0x50 armed with a fresh 25s paid lease window (fed by PaidLeaseWatchdogController)
+    RefreshCaveForPaidLive(*sess_, targetFps_, qpcFreq_);
     SaveLocalTrialUsedSeconds(auth_->trialKeyId, lastUsedSec_);
     if (!auth_->trialSessionId.empty()) {
         bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
@@ -379,7 +716,15 @@ bool TrialWatchdogController::upgradeLiveAfterActivation(const std::string& acti
     *proof_ = std::move(newProof);
     auth_->trialActive = false;
     auth_->licensed = true;
+    auth_->hasSavedPaidKey = true;
     auth_->licenseKey = activeKey;
+    if (liveLease) {
+        auth_->paidSessionId = liveLease->sessionId;
+        auth_->paidNextNonce = liveLease->nextNonce;
+        auth_->paidSeatEpoch = liveLease->seatEpoch;
+        auth_->paidLeaseTtlSec = liveLease->ttlSec;
+        auth_->paidHeartbeatSec = liveLease->heartbeatSec;
+    }
     sess_->isTrialSession = false;
     active_ = false;
     auth_ = nullptr;
@@ -503,6 +848,26 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
                 }
             }
             gPendingRevertOnClose = false;
+        } else if (gPaidWatchActive && gPaidSess && gPaidAuth) {
+            if (gPaidProof) gPaidProof->revoke();
+            RevertModEffects(*gPaidSess, true);
+            if (!gPaidAuth->paidSessionId.empty() && !gPaidAuth->paidNextNonce.empty()) {
+                bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+                if (lockedHttp) {
+                    EndOnlineSession(gPaidAuth->identity, gPaidAuth->licenseKey,
+                                     gPaidAuth->paidSessionId, gPaidAuth->paidNextNonce,
+                                     &gWatchHttp, 600, 700);
+                    gWatchHttp.close();
+                    LeaveCriticalSection(&gHttpCs);
+                } else {
+                    EndOnlineSession(gPaidAuth->identity, gPaidAuth->licenseKey,
+                                     gPaidAuth->paidSessionId, gPaidAuth->paidNextNonce,
+                                     nullptr, 600, 700);
+                }
+            }
+            gPaidWatchActive = false;
+    gPaidHbGen.fetch_add(1, std::memory_order_acq_rel);
+    gPaidHbHasResult.store(false, std::memory_order_release);
         }
         if (gCtrlCsInit) LeaveCriticalSection(&gCtrlCs);
         ReleaseHighResTimerPeriod();
@@ -764,51 +1129,68 @@ bool RunLiveTrialWatchdog(AuthSession& auth,
                     std::string normKey = NormalizeLicenseKeyPaste(rawCand);
                     if (!IsValidLicenseKeyFormat(normKey)) {
                         PrintActivationError(ActivateStatus::InvalidFormat);
-                    } else if (!auth.hb.spoof.hasPurchaseWarning() || ConfirmSpooferBeforeBind(auth.hb, nonInteractive)) {
-                        ConPrint(TR("  [*] Activating license key online...\n",
-                                    "  [*] \xD0\x90\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB0\xD1\x86\xD0\xB8\xD1\x8F \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD...\n"));
+                    } else {
+                        ConPrint(TR("  [*] Verifying license seat online...\n",
+                                    "  [*] \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD...\n"));
                         std::string activeKey;
                         std::optional<AuthProof> newProof;
                         ActivateStatus st = ActivateLicenseKeyOnline(auth.hb, normKey, licDir, licPath, activeKey, newProof);
                         if (st == ActivateStatus::Ok && newProof) {
-                            EnterCriticalSection(&gCtrlCs);
-                            gWatchActive = false;
-                            gPendingRevertOnClose = false;
-                            gWatchSess  = nullptr;
-                            gWatchAuth  = nullptr;
-                            gWatchProof = nullptr;
-                            LeaveCriticalSection(&gCtrlCs);
-
-                            UnlockCaveToUnlimitedLive(sess, targetFps, qpcFreq);
-                            SaveLocalTrialUsedSeconds(auth.trialKeyId, usedNow);
-                            {
-                                bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
-                                if (lockedHttp) {
-                                    SyncServerTrialUsageEx(auth.hb, auth.trialSessionId, usedNow,
-                                                           true, &gWatchHttp, 1000, 1200);
-                                    gWatchHttp.close();
-                                    LeaveCriticalSection(&gHttpCs);
-                                } else {
-                                    SyncServerTrialUsageEx(auth.hb, auth.trialSessionId, usedNow,
-                                                           true, nullptr, 1000, 1200);
-                                }
+                            OnlineLeaseResponse startLease{};
+                            std::optional<AuthProof> startProof;
+                            if (!auth.identity.isValid()) {
+                                LoadOrCreateInstallIdentity(auth.identity);
+                                auth.installId = auth.identity.installId;
                             }
+                            ActivateStatus startSt = StartOnlineSession(auth.identity, activeKey, startLease, startProof);
+                            if (startSt == ActivateStatus::Ok && startProof) {
+                                EnterCriticalSection(&gCtrlCs);
+                                gWatchActive = false;
+                                gPendingRevertOnClose = false;
+                                gWatchSess  = nullptr;
+                                gWatchAuth  = nullptr;
+                                gWatchProof = nullptr;
+                                LeaveCriticalSection(&gCtrlCs);
 
-                            proof = std::move(*newProof);
-                            auth.trialActive = false;
-                            auth.licensed = true;
-                            auth.licenseKey = activeKey;
-                            sess.isTrialSession = false;
-                            SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-                            ConPrint(TR("  [OK] License activated & bound to this PC (",
-                                        "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xB8 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD1\x8F\xD0\xB7\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBA \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC\xD1\x83 \xD0\x9F\xD0\x9A (") +
-                                     MaskLicenseKeyForDisplay(activeKey) + ")!\n");
-                            ConPrint(TR("  [OK] Upgraded live to Unlimited License (zero frame interruption).\n\n",
-                                        "  [OK] \xD0\x91\xD0\xB5\xD0\xB7\xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82\xD0\xBD\xD0\xB0\xD1\x8F \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBD\xD0\xB0 \xD0\xBB\xD0\xB5\xD1\x82\xD1\x83 (\xD0\xB1\xD0\xB5\xD0\xB7 \xD1\x80\xD0\xB0\xD0\xB7\xD1\x80\xD1\x8B\xD0\xB2\xD0\xB0 \xD0\xBA\xD0\xB0\xD0\xB4\xD1\x80\xD0\xBE\xD0\xB2).\n\n"));
-                            SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
-                            return false;
+                                RefreshCaveForPaidLive(sess, targetFps, qpcFreq);
+                                SaveLocalTrialUsedSeconds(auth.trialKeyId, usedNow);
+                                {
+                                    bool lockedHttp = (gCtrlCsInit && TryEnterCriticalSection(&gHttpCs) != 0);
+                                    if (lockedHttp) {
+                                        SyncServerTrialUsageEx(auth.hb, auth.trialSessionId, usedNow,
+                                                               true, &gWatchHttp, 1000, 1200);
+                                        gWatchHttp.close();
+                                        LeaveCriticalSection(&gHttpCs);
+                                    } else {
+                                        SyncServerTrialUsageEx(auth.hb, auth.trialSessionId, usedNow,
+                                                               true, nullptr, 1000, 1200);
+                                    }
+                                }
+
+                                proof = std::move(*startProof);
+                                auth.trialActive = false;
+                                auth.licensed = true;
+                                auth.hasSavedPaidKey = true;
+                                auth.licenseKey = activeKey;
+                                auth.paidSessionId = startLease.sessionId;
+                                auth.paidNextNonce = startLease.nextNonce;
+                                auth.paidSeatEpoch = startLease.seatEpoch;
+                                auth.paidLeaseTtlSec = startLease.ttlSec;
+                                auth.paidHeartbeatSec = startLease.heartbeatSec;
+                                sess.isTrialSession = false;
+                                SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+                                ConPrint(TR("  [OK] License activated on this PC (",
+                                            "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBD\xD0\xB0 \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC \xD0\x9F\xD0\x9A (") +
+                                         MaskLicenseKeyForDisplay(activeKey) + ")!\n");
+                                ConPrint(TR("  [OK] Upgraded live to Unlimited License (zero frame interruption).\n\n",
+                                            "  [OK] \xD0\x91\xD0\xB5\xD0\xB7\xD0\xBB\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82\xD0\xBD\xD0\xB0\xD1\x8F \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBD\xD0\xB0 \xD0\xBB\xD0\xB5\xD1\x82\xD1\x83 (\xD0\xB1\xD0\xB5\xD0\xB7 \xD1\x80\xD0\xB0\xD0\xB7\xD1\x80\xD1\x8B\xD0\xB2\xD0\xB0 \xD0\xBA\xD0\xB0\xD0\xB4\xD1\x80\xD0\xBE\xD0\xB2).\n\n"));
+                                SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+                                return false;
+                            }
+                            PrintActivationError(startSt);
+                        } else {
+                            PrintActivationError(st);
                         }
-                        PrintActivationError(st);
                     }
                 }
                 hasTimerOrigin = false;
@@ -890,22 +1272,38 @@ bool RunLiveTrialWatchdog(AuthSession& auth,
                     PrintActivationError(ActivateStatus::InvalidFormat);
                     continue;
                 }
-                if (!ConfirmSpooferBeforeBind(auth.hb, nonInteractive)) continue;
 
-                ConPrint(TR("  [*] Activating license key online...\n",
-                            "  [*] \xD0\x90\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB0\xD1\x86\xD0\xB8\xD1\x8F \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD...\n"));
+                ConPrint(TR("  [*] Verifying license seat online...\n",
+                            "  [*] \xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB0 \xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD0\xB8 \xD0\xBE\xD0\xBD\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD...\n"));
                 std::string activeKey;
                 std::optional<AuthProof> newProof;
                 ActivateStatus st = ActivateLicenseKeyOnline(auth.hb, normKey, licDir, licPath, activeKey, newProof);
                 if (st == ActivateStatus::Ok && newProof) {
-                    proof = std::move(*newProof);
+                    if (!auth.identity.isValid()) {
+                        LoadOrCreateInstallIdentity(auth.identity);
+                        auth.installId = auth.identity.installId;
+                    }
+                    OnlineLeaseResponse startLease{};
+                    std::optional<AuthProof> startProof;
+                    ActivateStatus startSt = StartOnlineSession(auth.identity, activeKey, startLease, startProof);
+                    if (startSt != ActivateStatus::Ok || !startProof) {
+                        PrintActivationError(startSt);
+                        continue;
+                    }
+                    proof = std::move(*startProof);
                     auth.trialActive = false;
                     auth.licensed = true;
+                    auth.hasSavedPaidKey = true;
                     auth.licenseKey = activeKey;
+                    auth.paidSessionId = startLease.sessionId;
+                    auth.paidNextNonce = startLease.nextNonce;
+                    auth.paidSeatEpoch = startLease.seatEpoch;
+                    auth.paidLeaseTtlSec = startLease.ttlSec;
+                    auth.paidHeartbeatSec = startLease.heartbeatSec;
                     sess.isTrialSession = false;
                     SetColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-                    ConPrint(TR("  [OK] License activated & bound to this PC (",
-                                "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xB8 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD1\x8F\xD0\xB7\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBA \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC\xD1\x83 \xD0\x9F\xD0\x9A (") +
+                    ConPrint(TR("  [OK] License activated on this PC (",
+                                "  [OK] \xD0\x9B\xD0\xB8\xD1\x86\xD0\xB5\xD0\xBD\xD0\xB7\xD0\xB8\xD1\x8F \xD0\xB0\xD0\xBA\xD1\x82\xD0\xB8\xD0\xB2\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBD\xD0\xB0 \xD1\x8D\xD1\x82\xD0\xBE\xD0\xBC \xD0\x9F\xD0\x9A (") +
                              MaskLicenseKeyForDisplay(activeKey) + ")!\n");
                     if (gameAlive && WaitForSingleObject(sess.hProc, 0) == WAIT_TIMEOUT) {
                         AcquireHighResTimerPeriod();

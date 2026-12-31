@@ -3,9 +3,12 @@
 // Redistribution of compiled binaries or modified forks is strictly prohibited.
 
 #include "cr1m/app_controller.hpp"
+#include "cr1m/auth.hpp"
 #include "cr1m/clients.hpp"
 #include "cr1m/config.hpp"
 #include "cr1m/i18n.hpp"
+#include "cr1m/install_identity.hpp"
+#include "cr1m/pacer.hpp"
 #include "cr1m/trial.hpp"
 #include "cr1m/util.hpp"
 #include "cr1m/vrr.hpp"
@@ -49,7 +52,8 @@ static void TestPrefsRoundTripAndFingerprint() {
     cr1m::WriteFileUtf8W((exeDir / "config.txt").wstring(), stockCfg);
 
     cr1m::ModConfig saved{};
-    saved.targetFpsOverride = 144;
+    saved.targetFpsOverride = 225;
+    saved.smoothVrrCap = false; // Ignored: permanently enforced ON
     saved.store = "STEAM";
     saved.autoVrr = "YES";
     saved.language = "FR";
@@ -62,6 +66,9 @@ static void TestPrefsRoundTripAndFingerprint() {
     saved.minimizeOnClose = false;
     saved.startWithWindows = true;
     saved.classicConsoleMode = true;
+    saved.windowWidth = 760;
+    saved.windowHeight = 640;
+    saved.windowMaximized = true;
 
     CHECK(cr1m::SaveUserPrefs(saved, appDir.string(), (exeDir / "config.txt").string()),
           "SaveUserPrefs writes atomically and mirrors config.txt");
@@ -70,12 +77,15 @@ static void TestPrefsRoundTripAndFingerprint() {
     CHECK(cr1m::ReadFileUtf8W((exeDir / "config.txt").wstring(), mirrored), "Mirrored config.txt readable");
     CHECK(mirrored.find("# CR1M Pro Mod v2.7.0 Configuration") != std::string::npos, "Comments preserved in config.txt");
     CHECK(mirrored.find("Store=STEAM") != std::string::npos, "Store mirrored to config.txt");
+    CHECK(mirrored.find("TargetFPS=225") != std::string::npos, "TargetFPS=225 mirrored to config.txt");
+    CHECK(mirrored.find("SmoothVrrCap=NO") == std::string::npos, "SmoothVrrCap=NO never emitted");
     CHECK(mirrored.find("DisplayPipeline=FLIP") != std::string::npos, "DisplayPipeline=FLIP mirrored to config.txt");
     CHECK(mirrored.find("Language=FR") != std::string::npos, "Language=FR mirrored to config.txt");
     CHECK(mirrored.find("ClassicConsole=YES") != std::string::npos, "ClassicConsole mirrored to config.txt");
 
     cr1m::ModConfig loaded = cr1m::LoadEffectiveConfig(exeDir.string(), appDir.string());
-    CHECK(loaded.targetFpsOverride == 144, "TargetFPS round-trip == 144");
+    CHECK(loaded.targetFpsOverride == 225, "TargetFPS round-trip == 225");
+    CHECK(loaded.smoothVrrCap == true, "SmoothVrrCap permanently enforced true");
     CHECK(loaded.store == "STEAM", "Store round-trip == STEAM");
     CHECK(loaded.autoVrr == "YES", "AutoEnableVRR round-trip == YES");
     CHECK(loaded.language == "FR", "Language round-trip == FR");
@@ -87,6 +97,9 @@ static void TestPrefsRoundTripAndFingerprint() {
     CHECK(loaded.trayLeftClick == "OPEN", "TrayLeftClick round-trip == OPEN");
     CHECK(loaded.minimizeOnClose == false, "MinimizeOnClose round-trip == false");
     CHECK(loaded.classicConsoleMode == true, "ClassicConsole round-trip == true");
+    CHECK(loaded.windowWidth == 760, "WindowWidth round-trip == 760");
+    CHECK(loaded.windowHeight == 640, "WindowHeight round-trip == 640");
+    CHECK(loaded.windowMaximized == true, "WindowMaximized round-trip == true");
 
     // Verify Language=AUTO stays AUTO even if legacy language.cfg previously existed
     saved.language = "AUTO";
@@ -308,20 +321,250 @@ static void TestGpuShorteningAndSnapshotJson() {
 
     cr1m::UiSnapshot s{};
     s.phase = cr1m::AppPhase::Ready;
-    s.authState = cr1m::AuthProbeState::Licensed;
+    s.authState = cr1m::AuthProbeState::PaidCooldown;
+    s.cooldownRetryAfterSec = 43200ULL;
     s.lang = cr1m::UiLang::AR;
     s.preferredClient = "MSSTORE";
     s.cfg.textSize = "LARGE";
     s.cfg.detectedCountry = "SA";
     s.cfg.classicConsoleMode = false;
+    s.cfg.windowWidth = 720;
+    s.cfg.windowHeight = 600;
+    s.cfg.windowMaximized = true;
     std::string j = cr1m::SerializeSnapshotJson(s);
     CHECK(j.find("\"phase\":\"Ready\"") != std::string::npos &&
+          j.find("\"smoothVrrCap\":true") != std::string::npos &&
+          j.find("\"authState\":\"PaidCooldown\"") != std::string::npos &&
+          j.find("\"cooldownRetryAfterSec\":43200") != std::string::npos &&
+          j.find("\"windowWidth\":720") != std::string::npos &&
+          j.find("\"windowHeight\":600") != std::string::npos &&
+          j.find("\"windowMaximized\":true") != std::string::npos &&
           j.find("\"lang\":\"AR\"") != std::string::npos &&
           j.find("\"textSize\":\"LARGE\"") != std::string::npos &&
           j.find("\"detectedCountry\":\"SA\"") != std::string::npos &&
           j.find("\"classicConsoleMode\":false") != std::string::npos &&
           j.find("\"preferredClient\":\"MSSTORE\"") != std::string::npos,
-          "SerializeSnapshotJson outputs valid structured fields including 6-lang and textSize");
+          "SerializeSnapshotJson outputs v2.8 authState, cooldownRetryAfterSec, and window geometry");
+}
+
+static void TestInstallIdentityDpapiAndDpop() {
+    std::printf("--- TestInstallIdentityDpapiAndDpop ---\n");
+    fs::path tmpRoot = fs::temp_directory_path() / "cr1m_v28_unit_identity";
+    std::error_code ec;
+    fs::remove_all(tmpRoot, ec);
+    fs::create_directories(tmpRoot, ec);
+
+    cr1m::InstallIdentity id1{};
+    CHECK(cr1m::LoadOrCreateInstallIdentity(id1, tmpRoot.string()),
+          "LoadOrCreateInstallIdentity generates ECDSA P-256 identity and persists DPAPI blob");
+    CHECK(id1.isValid(), "Generated InstallIdentity has valid 64-hex installId & 130-hex uncompressed pubkey");
+    CHECK(!id1.ephemeral, "DPAPI + file persistence succeeds on Windows");
+
+    // Reloading from same directory must decrypt the exact same installId + pubkey
+    cr1m::InstallIdentity id2{};
+    CHECK(cr1m::LoadOrCreateInstallIdentity(id2, tmpRoot.string()),
+          "Second LoadOrCreateInstallIdentity reloads persisted DPAPI blob");
+    CHECK(id2.installId == id1.installId && id2.dpopPubHex == id1.dpopPubHex,
+          "Reloaded InstallIdentity matches original installId & dpopPubHex byte for byte");
+
+    // Sign DPoP canonical request and verify with real Windows CNG ECDSA P-256
+    std::string nonce;
+    CHECK(cr1m::GenerateRandomHex(16, nonce) && nonce.size() == 32, "GenerateRandomHex(16) returns 32 lower hex chars");
+    std::string ts = cr1m::FormatUtcIso8601Now();
+    CHECK(ts.size() == 20 && ts.back() == 'Z', "FormatUtcIso8601Now outputs valid UTC ISO-8601");
+
+    std::string sigHex;
+    const std::string key = "CR1M-TEST-2888-ABCD";
+    CHECK(cr1m::SignDpopRequest(id2, "/api/session/start", key, "none", nonce, ts, sigHex),
+          "SignDpopRequest produces 64-byte IEEE P1363 ECDSA P-256 signature");
+    CHECK(sigHex.size() == 128, "DPoP signature hex length is 128 chars");
+
+    std::string canon = cr1m::BuildDpopCanonicalMessage("/api/session/start", key, id2.installId, "none", nonce, ts);
+    std::string expectedCanon = "CR1M-DPOP-V1|/api/session/start|" + key + "|" + id2.installId + "|none|" + nonce + "|" + ts;
+    CHECK(canon == expectedCanon, "BuildDpopCanonicalMessage matches CR1M-DPOP-V1 wire format byte for byte");
+
+    // Verify installId == LowerHex(SHA256("CR1M_INSTALL_V1|" + dpopPubHex)) matching worker/sessionHandler.ts
+    BYTE idDigest[32]{};
+    std::string idMat = "CR1M_INSTALL_V1|" + id2.dpopPubHex;
+    CHECK(cr1m::ComputeSha256Bytes(idMat.data(), idMat.size(), idDigest) &&
+          cr1m::BytesToLowerHex(idDigest, sizeof(idDigest)) == id2.installId,
+          "installId equals SHA256('CR1M_INSTALL_V1|' + dpopPubHex) byte for byte");
+
+    CHECK(cr1m::VerifyDpopSignatureWithPubHex(id2.dpopPubHex, canon, sigHex),
+          "CNG ECDSA P-256 verifies DPoP signature against exported 65-byte uncompressed pubkey");
+
+    // Tampered message MUST fail verification
+    std::string badCanon = cr1m::BuildDpopCanonicalMessage("/api/session/heartbeat", key, id2.installId, "none", nonce, ts);
+    CHECK(!cr1m::VerifyDpopSignatureWithPubHex(id2.dpopPubHex, badCanon, sigHex),
+          "DPoP signature fails verification on tampered path");
+
+    // Corrupting the DPAPI file safely triggers fresh keypair regeneration (never crashes)
+    cr1m::WriteFileUtf8W((tmpRoot / "install.id").wstring(), "CR1M-ID-V1|deadbeef00112233445566778899aabbccddeeff");
+    cr1m::InstallIdentity id3{};
+    CHECK(cr1m::LoadOrCreateInstallIdentity(id3, tmpRoot.string()) && id3.isValid() && id3.installId != id1.installId,
+          "Corrupted/foreign-PC DPAPI blob safely regenerates a fresh InstallIdentity");
+
+    // Process-wide cache returns identical default InstallIdentity across repeated calls
+    cr1m::InstallIdentity defA{}, defB{};
+    CHECK(cr1m::LoadOrCreateInstallIdentity(defA) && cr1m::LoadOrCreateInstallIdentity(defB) &&
+          defA.isValid() && defA.installId == defB.installId && defA.dpopPubHex == defB.dpopPubHex,
+          "Default LoadOrCreateInstallIdentity returns stable cached identity across calls");
+
+    fs::remove_all(tmpRoot, ec);
+}
+
+static void TestLegacyKeyExtractionAndPaidLeaseMath() {
+    std::printf("--- TestLegacyKeyExtractionAndPaidLeaseMath ---\n");
+    std::string k;
+    CHECK(cr1m::ExtractLicenseKeyFromSavedText("CR1M-KEY-V3|CR1M-ABCD-2345-WXYZ\n", k) && k == "CR1M-ABCD-2345-WXYZ",
+          "Extracts v2.8 CR1M-KEY-V3 saved key");
+    CHECK(cr1m::ExtractLicenseKeyFromSavedText("CR1M-V2|CR1M-LEGACY-9999|" + std::string(64, 'a') + "|2026-11-21T00:00:00Z|" + std::string(512, 'b'), k) == false,
+          "Rejects invalid 6-char segment in malformed CR1M-V2");
+    CHECK(cr1m::ExtractLicenseKeyFromSavedText("CR1M-V2|CR1M-LEGC-2777-AAAA|" + std::string(64, 'a') + "|2026-11-21T00:00:00Z|" + std::string(512, 'b'), k) && k == "CR1M-LEGC-2777-AAAA",
+          "Seamlessly extracts plaintext key from legacy v2.6/v2.7 CR1M-V2 offline receipt");
+    CHECK(cr1m::ExtractLicenseKeyFromSavedText("  cr1m-port-2888-bbbb \r\n", k) && k == "CR1M-PORT-2888-BBBB",
+          "Extracts plaintext portable license.key");
+
+    // Verify BuildLeaseCanonicalMessage byte-for-byte parity with worker/sessionHandler.ts
+    std::string leaseMsg = cr1m::BuildLeaseCanonicalMessage(
+        "active", "CR1M-TEST-2888-ABCD", std::string(64, 'a'), "0123456789abcdef0123456789abcdef",
+        2ULL, 360ULL, "fedcba9876543210fedcba9876543210", "00112233445566778899aabbccddeeff");
+    std::string expectedLeaseMsg =
+        "CR1M-LEASE-V1|active|CR1M-TEST-2888-ABCD|" + std::string(64, 'a') +
+        "|0123456789abcdef0123456789abcdef|2|360|fedcba9876543210fedcba9876543210|00112233445566778899aabbccddeeff";
+    CHECK(leaseMsg == expectedLeaseMsg, "BuildLeaseCanonicalMessage matches CR1M-LEASE-V1 wire format byte for byte");
+
+    // Monotonic QPC paid lease math & 15-minute 5xx outage cap
+    cr1m::PaidLeaseDeadlineState st{};
+    st.qpcFreq = 10000000ULL; // 10 MHz
+    uint64_t t0 = 1000ULL * st.qpcFreq;
+    cr1m::ApplyPaidLeaseHeartbeatSuccess(st, t0, 360ULL);
+    CHECK(st.localLeaseDeadlineQpc == t0 + 360ULL * st.qpcFreq,
+          "Initial paid lease deadline set to nowQpc + 360s");
+    CHECK(cr1m::ComputePaidCaveLeaseQpc(t0, st.qpcFreq, st.localLeaseDeadlineQpc) == t0 + 25ULL * st.qpcFreq,
+          "Cave lease step feeds nowQpc + 25s while deadline is far ahead");
+    uint64_t nearEnd = st.localLeaseDeadlineQpc - 10ULL * st.qpcFreq;
+    CHECK(cr1m::ComputePaidCaveLeaseQpc(nearEnd, st.qpcFreq, st.localLeaseDeadlineQpc) == st.localLeaseDeadlineQpc,
+          "Cave lease clamps strictly to localLeaseDeadlineQpc");
+
+    // Repeated HTTP 5xx server outage grace MUST cap at lastServerOkQpc + 900s (15m)
+    for (uint64_t sec = 300ULL; sec <= 1200ULL; sec += 120ULL) {
+        cr1m::ApplyPaidLeaseServerOutageGrace(st, t0 + sec * st.qpcFreq, 180ULL, 900ULL);
+    }
+    CHECK(st.localLeaseDeadlineQpc == t0 + 900ULL * st.qpcFreq,
+          "5xx server outage grace strictly caps at 900s (15m) past last verified server heartbeat");
+    CHECK(cr1m::ComputePaidLeaseRetryDelaySec(1) == 15ULL &&
+          cr1m::ComputePaidLeaseRetryDelaySec(2) == 30ULL &&
+          cr1m::ComputePaidLeaseRetryDelaySec(3) == 60ULL &&
+          cr1m::ComputePaidLeaseRetryDelaySec(9) == 60ULL,
+          "Retry schedule follows +15s / +30s / +60s");
+
+    // Forged CR1M-LEASE-V1 signature MUST be rejected
+    auto badLease = cr1m::VerifySignedLeaseStatement(
+        "active", "CR1M-TEST-2888-ABCD", std::string(64, 'a'), std::string(32, 'b'),
+        1, 360, std::string(32, 'c'), std::string(32, 'd'), std::string(512, 'e'));
+    CHECK(!badLease.has_value(), "VerifySignedLeaseStatement rejects forged RSA-2048 signature");
+
+    // PaidLeaseWatchdogController clears session tokens on stopAndRevert even when sendEndSession=false
+    cr1m::PaidLeaseWatchdogController pwd;
+    CHECK(!pwd.isActive(), "Idle PaidLeaseWatchdogController starts inactive");
+    {
+        cr1m::AuthSession fakeAuth{};
+        fakeAuth.licensed = true;
+        fakeAuth.licenseKey = "CR1M-TEST-2888-ABCD";
+        fakeAuth.paidSessionId = "0123456789abcdef0123456789abcdef";
+        fakeAuth.paidNextNonce = "fedcba9876543210fedcba9876543210";
+        cr1m::ModSessionState fakeSess{};
+        auto dummyProof = cr1m::ActivateTrialTokenFromPub();
+        CHECK(dummyProof.has_value(), "Minted local test AuthProof for watchdog lifecycle test");
+        pwd.start(&fakeAuth, &fakeSess, &(*dummyProof), 144u);
+        CHECK(pwd.isActive(), "PaidLeaseWatchdogController becomes active after start()");
+        pwd.stopAndRevert(true, false);
+        CHECK(!pwd.isActive() && fakeAuth.paidSessionId.empty() && fakeAuth.paidNextNonce.empty(),
+              "stopAndRevert(sendEndSession=false) clears paidSessionId and paidNextNonce cleanly");
+    }
+    pwd.stopAndRevert(true, false);
+    CHECK(!pwd.isActive(), "Idempotent double stopAndRevert on PaidLeaseWatchdogController");
+}
+
+static void TestAppControllerKeyActivationCompletesAfterStart() {
+    std::printf("[TEST] AppController key activation completes after start()...\n");
+    cr1m::AppController ctrl;
+    cr1m::StartupOptions opts{};
+    opts.noOta = true;
+    opts.cliLang = "EN";
+    ctrl.start(NULL, 0, 0, 0, opts);
+
+    // Invalid 18-char key returns InvalidFormat locally without hitting network;
+    // must transition keyActivationBusy back to false and populate keyErrorText.
+    ctrl.requestSubmitLicenseKey("CR1M-JHVP-CM7B-W9Y", false);
+
+    bool settled = false;
+    std::string errText;
+    uint64_t deadline = GetTickCount64() + 15000ULL;
+    while (GetTickCount64() < deadline) {
+        cr1m::UiSnapshot s = ctrl.getSnapshot();
+        if (!s.keyActivationBusy && !s.keyErrorText.empty()) {
+            settled = true;
+            errText = s.keyErrorText;
+            break;
+        }
+        Sleep(50);
+    }
+    ctrl.stopAndRevertSync();
+    CHECK(settled, "AppController::start() keeps lifetime guard alive so KeyActivationDone completes");
+    CHECK(errText.find("Invalid format") != std::string::npos,
+          "Invalid 18-char key surfaces Invalid format error instead of hanging on Checking...");
+}
+
+static void TestHighFpsVrrAndPacerMetrics() {
+    std::printf("--- TestHighFpsVrrAndPacerMetrics ---\n");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(60) == 120, "60 Hz keeps 120 FPS default");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(75) == 72, "75 Hz -> 72 FPS");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(95) == 92, "95 Hz -> 92 FPS (never 0 headroom)");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(100) == 95, "100 Hz -> 95 FPS");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(115) == 110, "115 Hz -> 110 FPS");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(120) == 114, "120 Hz -> 114 FPS");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(144) == 136, "144 Hz -> 136 FPS");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(165) == 154, "165 Hz -> 154 FPS");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(180) == 172, "180 Hz -> 172 FPS");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(200) == 190, "200 Hz -> 190 FPS");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(240) == 225, "240 Hz -> 225 FPS smooth VRR ceiling");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(280) == 225, "280 Hz -> 225 FPS stable ceiling");
+    CHECK(cr1m::ComputeVrrSmoothCeiling(360) == 225, "360 Hz -> 225 FPS stable ceiling");
+
+    cr1m::ModConfig cfg{};
+    cfg.targetFpsOverride = 0;
+    cfg.smoothVrrCap = true;
+    CHECK(cr1m::ComputeSafeTargetFps(cfg, 240) == 225, "AUTO @ 240 Hz -> 225 FPS");
+
+    cfg.smoothVrrCap = false;
+    CHECK(cr1m::ComputeSafeTargetFps(cfg, 240) == 225, "AUTO @ 240 Hz permanently enforces 225 FPS smooth VRR cap");
+    CHECK(cr1m::ComputeSafeTargetFps(cfg, 360) == 225, "AUTO @ 360 Hz permanently enforces 225 FPS cap");
+
+    cfg.targetFpsOverride = 225;
+    cfg.smoothVrrCap = true;
+    CHECK(cr1m::ComputeSafeTargetFps(cfg, 240) == 225, "225 @ 240 Hz -> 225 FPS");
+    CHECK(cr1m::ComputeSafeTargetFps(cfg, 360) == 225, "225 @ 360 Hz -> 225 FPS");
+    CHECK(cr1m::ComputeSafeTargetFps(cfg, 144) == 136, "225 @ 144 Hz -> 136 FPS smooth VRR ceiling");
+
+    cfg.targetFpsOverride = 154;
+    cfg.smoothVrrCap = true;
+    CHECK(cr1m::ComputeSafeTargetFps(cfg, 240) == 154, "154 @ 240 Hz stays exact 154 FPS");
+
+    cfg.targetFpsOverride = 240;
+    cfg.smoothVrrCap = false;
+    CHECK(cr1m::ComputeSafeTargetFps(cfg, 240) == 225, "Legacy 240 + SmoothVrrCap OFF @ 240 Hz clamps to 225 FPS");
+
+    cfg.targetFpsOverride = 300;
+    CHECK(cr1m::ComputeSafeTargetFps(cfg, 360) == 225, "300 override clamps to kMaxTargetFps 225");
+
+    // Pacer tick ceiling & adaptive spin margin at 10 MHz QPC
+    const uint64_t qf = 10000000ULL;
+    CHECK(cr1m::ComputePacerTicksPerFrame(qf, 225) == 44445ULL, "225 FPS uses ceiling 44445 ticks");
+    CHECK(cr1m::ComputePacerTicksPerFrame(qf, 154) == 64936ULL, "154 FPS uses ceiling 64936 ticks");
+    CHECK(cr1m::ComputeAdaptiveSpinMarginTicks(qf, 154) == 14000ULL, "154 FPS preserves 1.40 ms spin margin");
+    CHECK(cr1m::ComputeAdaptiveSpinMarginTicks(qf, 225) == 11990ULL, "225 FPS adapts spin margin to ~1.20 ms");
 }
 
 int main(int argc, char** argv) {
@@ -339,6 +582,10 @@ int main(int argc, char** argv) {
     TestPreferredClientResolution();
     TestTrialWatchdogIdleAndIdempotentStop();
     TestGpuShorteningAndSnapshotJson();
+    TestHighFpsVrrAndPacerMetrics();
+    TestInstallIdentityDpapiAndDpop();
+    TestLegacyKeyExtractionAndPaidLeaseMath();
+    TestAppControllerKeyActivationCompletesAfterStart();
     if (gFails > 0) {
         std::fprintf(stderr, "\n=== C++ CORE TESTS FAILED (%d failures) ===\n", gFails);
         return 1;

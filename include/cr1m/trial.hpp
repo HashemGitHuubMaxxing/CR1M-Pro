@@ -67,6 +67,56 @@ struct TrialTickResult {
     uint64_t usedSec = 0;
 };
 
+struct PaidLeaseTickResult {
+    bool gameExited = false;
+    bool superseded = false;
+    bool transfersLocked = false;
+    bool revoked = false;
+    bool offlineExpired = false;
+    uint64_t retryAfterSec = 0;
+};
+
+// Pure monotonic QPC lease deadline helper (unit-testable without live Blitz process)
+struct PaidLeaseDeadlineState {
+    uint64_t qpcFreq = 1;
+    uint64_t lastServerOkQpc = 0;
+    uint64_t localLeaseDeadlineQpc = 0;
+    uint32_t consecutiveFailCount = 0;
+};
+
+uint64_t ComputePaidCaveLeaseQpc(uint64_t nowQpc, uint64_t qpcFreq, uint64_t localLeaseDeadlineQpc);
+void ApplyPaidLeaseHeartbeatSuccess(PaidLeaseDeadlineState& st, uint64_t nowQpc, uint64_t ttlSec);
+void ApplyPaidLeaseServerOutageGrace(PaidLeaseDeadlineState& st, uint64_t nowQpc, uint64_t graceStepSec = 180ULL, uint64_t maxOutageCapSec = 900ULL);
+uint64_t ComputePaidLeaseRetryDelaySec(uint32_t consecutiveFailCount);
+
+class PaidLeaseWatchdogController {
+public:
+    PaidLeaseWatchdogController() = default;
+    ~PaidLeaseWatchdogController() { stopAndRevert(true, true); }
+
+    PaidLeaseWatchdogController(const PaidLeaseWatchdogController&) = delete;
+    PaidLeaseWatchdogController& operator=(const PaidLeaseWatchdogController&) = delete;
+
+    void start(AuthSession* auth, ModSessionState* sess, AuthProof* proof, uint32_t targetFps);
+    void setTargetFps(uint32_t targetFps) { targetFps_ = targetFps; }
+    PaidLeaseTickResult tick();
+    void renewCaveLeaseNow();
+    void stopAndRevert(bool fastShutdown = false, bool sendEndSession = true);
+    bool isActive() const { return active_; }
+
+private:
+    bool                   active_ = false;
+    AuthSession*           auth_ = nullptr;
+    ModSessionState*       sess_ = nullptr;
+    AuthProof*             proof_ = nullptr;
+    uint32_t               targetFps_ = 60;
+    PaidLeaseDeadlineState deadline_{};
+    uint64_t               heartbeatIntervalSec_ = 120;
+    uint64_t               nextHeartbeatQpc_ = 0;
+    uint64_t               lastCaveRenewQpc_ = 0;
+    bool                   triedNonceResync_ = false;
+};
+
 class TrialWatchdogController {
 public:
     TrialWatchdogController() = default;
@@ -76,9 +126,11 @@ public:
     TrialWatchdogController& operator=(const TrialWatchdogController&) = delete;
 
     void start(AuthSession* auth, ModSessionState* sess, AuthProof* proof, uint32_t targetFps);
+    void setTargetFps(uint32_t targetFps) { targetFps_ = targetFps; }
     TrialTickResult tick();
     void renewLeaseNow();
-    bool upgradeLiveAfterActivation(const std::string& activeKey, AuthProof newProof);
+    bool upgradeLiveAfterActivation(const std::string& activeKey, AuthProof newProof,
+                                    const OnlineLeaseResponse* liveLease = nullptr);
     void stopAndRevert(bool fastShutdown = false, bool forceExpiredBudget = false);
     bool isActive() const { return active_; }
     uint64_t remainingSec() const { return lastRemSec_; }

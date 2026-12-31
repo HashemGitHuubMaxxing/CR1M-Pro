@@ -6,7 +6,7 @@ param(
     [int]$BuildChannel = 1,
     [string]$Compiler = "",
     [string]$OutDir = "",
-    [string]$ZipTimestampUtc = "2026-12-25T00:00:00Z",
+    [string]$ZipTimestampUtc = "2026-12-31T00:00:00Z",
     [switch]$SkipVerification
 )
 

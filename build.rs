@@ -34,8 +34,8 @@ fn main() {
 
     // Core C++20 engine Windows system dependencies
     for sys_lib in [
-        "bcrypt", "dxgi", "iphlpapi", "winhttp", "winmm", "shell32", "ole32", "psapi", "advapi32",
-        "user32", "uuid",
+        "bcrypt", "crypt32", "dxgi", "iphlpapi", "winhttp", "winmm", "shell32", "ole32", "psapi",
+        "advapi32", "user32", "uuid",
     ] {
         println!("cargo:rustc-link-lib=dylib={}", sys_lib);
     }

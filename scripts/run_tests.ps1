@@ -44,7 +44,7 @@ if (-not $RustOnly) {
         (Join-Path $root "tests\test_cpp_core.cpp")
     ) + $cppFiles + @(
         "-o", $testExe,
-        "-lbcrypt", "-ldxgi", "-liphlpapi", "-lwinhttp", "-lwinmm", "-lshell32", "-lole32", "-lpsapi", "-ladvapi32", "-luser32", "-luuid"
+        "-lbcrypt", "-lcrypt32", "-ldxgi", "-liphlpapi", "-lwinhttp", "-lwinmm", "-lshell32", "-lole32", "-lpsapi", "-ladvapi32", "-luser32", "-luuid"
     )
 
     & $cc @args

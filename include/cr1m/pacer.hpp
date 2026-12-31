@@ -72,8 +72,11 @@ struct Crm6TimerBindings {
     uint64_t maxGuardTicks = 500000;
 };
 
+uint64_t          ComputePacerTicksPerFrame(uint64_t qpcFreq, uint32_t targetFps);
+uint64_t          ComputeAdaptiveSpinMarginTicks(uint64_t qpcFreq, uint32_t targetFps);
 uint64_t          CreateHighResRemoteTimer(HANDLE hp);
-Crm6TimerBindings PrepareCrm6Timers(HANDLE hp, DWORD pid, bool is64, uint64_t qpcFreq, bool forceSpin = false);
+Crm6TimerBindings PrepareCrm6Timers(HANDLE hp, DWORD pid, bool is64, uint64_t qpcFreq,
+                                    bool forceSpin = false, uint32_t targetFps = 154);
 
 std::vector<uint8_t> BuildX64Cave(uint32_t targetFps, uint64_t ticksPerFrame,
                                   uint64_t pIatQpc, uint64_t pIatSleep,

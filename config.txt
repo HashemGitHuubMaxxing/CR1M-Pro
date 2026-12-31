@@ -1,5 +1,5 @@
-# CR1M Pro Mod v2.7.0 Configuration
-# TargetFPS: AUTO (recommended: adapts to monitor Hz, capped at engine 154 FPS) or 30..154
+# CR1M Pro Mod v2.8.1 Configuration
+# TargetFPS: AUTO (recommended: adapts to monitor Hz with smooth VRR cap, up to 225 FPS) or 30..225
 TargetFPS=AUTO
 
 # Store: AUTO (detect MS Store / Steam / WGC), MSSTORE, STEAM, or WGC

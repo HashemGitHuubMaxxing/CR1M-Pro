@@ -86,6 +86,28 @@ uintptr_t ResolveRemoteExport(HANDLE hp, DWORD pid, bool is64, const wchar_t* dl
 
 } // namespace
 
+uint64_t ComputePacerTicksPerFrame(uint64_t qpcFreq, uint32_t targetFps) {
+    if (qpcFreq == 0) qpcFreq = 10000000ULL;
+    if (targetFps == 0) return 0ULL;
+    // Ceiling division prevents fractional-tick overshoot above targetFps (e.g. 240 FPS -> 41,667 ticks = 239.998 FPS).
+    return (qpcFreq + static_cast<uint64_t>(targetFps) - 1ULL) / static_cast<uint64_t>(targetFps);
+}
+
+uint64_t ComputeAdaptiveSpinMarginTicks(uint64_t qpcFreq, uint32_t targetFps) {
+    if (qpcFreq == 0) qpcFreq = 10000000ULL;
+    // Classic 1.40 ms spin margin up to 165 FPS; scales smoothly to 1.125-1.20 ms at 225-240 FPS
+    // so SetWaitableTimerEx stays engaged while keeping >1.1 ms wake-jitter absorption on Windows 11.
+    uint64_t marginUs = 1400ULL;
+    if (targetFps > 165u) {
+        uint64_t frameUs = 1000000ULL / static_cast<uint64_t>(targetFps);
+        uint64_t scaledUs = (frameUs * 27ULL) / 100ULL;
+        if (scaledUs < 1100ULL) scaledUs = 1100ULL;
+        if (scaledUs > 1400ULL) scaledUs = 1400ULL;
+        marginUs = scaledUs;
+    }
+    return (qpcFreq * marginUs) / 1000000ULL;
+}
+
 uint64_t CreateHighResRemoteTimer(HANDLE hp) {
     HANDLE hLocal = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!hLocal) return 0ULL;
@@ -95,11 +117,12 @@ uint64_t CreateHighResRemoteTimer(HANDLE hp) {
     return ok ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hRemote)) : 0ULL;
 }
 
-Crm6TimerBindings PrepareCrm6Timers(HANDLE hp, DWORD pid, bool is64, uint64_t qpcFreq, bool forceSpin) {
+Crm6TimerBindings PrepareCrm6Timers(HANDLE hp, DWORD pid, bool is64, uint64_t qpcFreq,
+                                    bool forceSpin, uint32_t targetFps) {
     Crm6TimerBindings b{};
     if (qpcFreq == 0) qpcFreq = 10000000ULL;
     b.scaleQ20   = ((10000000ULL << 20) + (qpcFreq / 2ULL)) / qpcFreq;
-    b.spinMargin = (qpcFreq * 1400ULL) / 1000000ULL;
+    b.spinMargin = ComputeAdaptiveSpinMarginTicks(qpcFreq, targetFps);
     b.leadTicks  = 0;
     uint64_t mg = qpcFreq / 20ULL;
     if (mg < 50000ULL) mg = 50000ULL;

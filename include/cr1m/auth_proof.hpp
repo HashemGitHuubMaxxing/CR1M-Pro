@@ -38,6 +38,17 @@ std::optional<AuthProof> VerifySignedReceipt(
     std::string& outLicenseKey,
     std::string* outIssuedAt = nullptr);
 
+std::optional<AuthProof> VerifySignedLeaseStatement(
+    const std::string& verdict,
+    const std::string& licenseKey,
+    const std::string& installId,
+    const std::string& sessionId,
+    uint64_t seatEpoch,
+    uint64_t ttlSec,
+    const std::string& clientNonce,
+    const std::string& nextNonce,
+    const std::string& sigHex);
+
 std::optional<AuthProof> ActivateTrialTokenFromPub();
 
 namespace detail {
@@ -124,6 +135,10 @@ public:
         return isValid() && trialMode_;
     }
 
+    [[nodiscard]] bool hasActiveLease() const noexcept {
+        return isValid() && leaseSec_ > 0;
+    }
+
     [[nodiscard]] uint32_t deriveCaveMagic() const noexcept {
         return isValid() ? kCaveMagic : 0u;
     }
@@ -134,7 +149,7 @@ public:
 
     [[nodiscard]] uint64_t computeInitialLeaseQpc(uint64_t nowQpc, uint64_t freqQpc) const noexcept {
         if (!isValid()) return 1ULL;
-        if (!trialMode_) return 0ULL;
+        if (leaseSec_ == 0ULL) return 0ULL;
         return nowQpc + leaseSec_ * freqQpc;
     }
 
@@ -164,6 +179,16 @@ private:
         const std::string& receiptText,
         std::string& outLicenseKey,
         std::string* outIssuedAt);
+    friend std::optional<AuthProof> VerifySignedLeaseStatement(
+        const std::string& verdict,
+        const std::string& licenseKey,
+        const std::string& installId,
+        const std::string& sessionId,
+        uint64_t seatEpoch,
+        uint64_t ttlSec,
+        const std::string& clientNonce,
+        const std::string& nextNonce,
+        const std::string& sigHex);
     friend std::optional<AuthProof> ActivateTrialTokenFromPub();
 };
 

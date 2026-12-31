@@ -53,8 +53,11 @@ cr1m::ModConfig ParsePrefsJson(const char* json, const cr1m::ModConfig& base) {
     std::string s(json);
     uint64_t fps = 0;
     if (cr1m::JsonExtractUint64Field(s, "targetFpsOverride", fps)) {
-        cfg.targetFpsOverride = (fps >= 30 && fps <= 154) ? static_cast<int>(fps) : 0;
+        cfg.targetFpsOverride = (fps >= static_cast<uint64_t>(cr1m::kMinTargetFps) &&
+                                 fps <= static_cast<uint64_t>(cr1m::kMaxTargetFps))
+            ? static_cast<int>(fps) : 0;
     }
+    cfg.smoothVrrCap = true;
     std::string v;
     if (cr1m::JsonExtractStringField(s, "store", v)) {
         std::string u = cr1m::ToUpperAscii(v);
@@ -95,6 +98,14 @@ cr1m::ModConfig ParsePrefsJson(const char* json, const cr1m::ModConfig& base) {
     cr1m::JsonExtractBoolField(s, "minimizeOnClose", cfg.minimizeOnClose);
     cr1m::JsonExtractBoolField(s, "startWithWindows", cfg.startWithWindows);
     cr1m::JsonExtractBoolField(s, "classicConsoleMode", cfg.classicConsoleMode);
+    uint64_t winW = 0, winH = 0;
+    if (cr1m::JsonExtractUint64Field(s, "windowWidth", winW) && (winW == 0 || (winW >= 360 && winW <= 7680))) {
+        cfg.windowWidth = static_cast<int>(winW);
+    }
+    if (cr1m::JsonExtractUint64Field(s, "windowHeight", winH) && (winH == 0 || (winH >= 440 && winH <= 4320))) {
+        cfg.windowHeight = static_cast<int>(winH);
+    }
+    cr1m::JsonExtractBoolField(s, "windowMaximized", cfg.windowMaximized);
     return cfg;
 }
 
@@ -186,7 +197,9 @@ void cr1m_engine_update_prefs_json(Cr1mEngine* eng, const char* prefsJsonUtf8) {
     if (!eng || !prefsJsonUtf8) return;
     cr1m::UiSnapshot cur = eng->controller.getSnapshot();
     cr1m::ModConfig updated = ParsePrefsJson(prefsJsonUtf8, cur.cfg);
-    eng->controller.requestUpdatePrefs(updated);
+    uint64_t prefsSeq = 0;
+    cr1m::JsonExtractUint64Field(std::string(prefsJsonUtf8), "prefsSeq", prefsSeq);
+    eng->controller.requestUpdatePrefs(updated, prefsSeq);
 }
 
 void cr1m_engine_apply_vrr_fix(Cr1mEngine* eng) {

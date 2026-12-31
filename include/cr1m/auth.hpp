@@ -8,7 +8,9 @@
 #include "cr1m/auth_proof.hpp"
 #include "cr1m/build_config.hpp"
 #include "cr1m/hwid.hpp"
+#include "cr1m/install_identity.hpp"
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -19,14 +21,23 @@ struct AuthSession {
     bool licensed = false;
     bool trialActive = false;
     bool otaLaunched = false;
+    bool hasSavedPaidKey = false;
     uint64_t trialUsedSec = 0;
     uint64_t trialRemainingSec = 0;
     uint64_t maxWallSec = 0;
     uint64_t firstWallSec = 0;
     std::string licenseKey;
+    std::string installId;
+    std::string paidSessionId;
+    std::string paidNextNonce;
+    uint64_t paidSeatEpoch = 0;
+    uint64_t paidLeaseTtlSec = 360;
+    uint64_t paidHeartbeatSec = 120;
+    uint64_t cooldownRetryAfterSec = 0;
     std::string trialKeyId;
     std::string trialSessionId;
     HwidBundle hb;
+    InstallIdentity identity;
 };
 
 enum class ActivateStatus {
@@ -34,6 +45,8 @@ enum class ActivateStatus {
     InvalidFormat,
     NotFound,
     HwidMismatch,
+    SwitchCooldown,
+    TransfersLocked,
     Revoked,
     RateLimited,
     NetworkError,
@@ -43,6 +56,9 @@ enum class ActivateStatus {
 
 enum class AuthProbeState {
     Licensed = 0,
+    PaidCooldown,
+    PaidTransfersLocked,
+    PaidOffline,
     TrialAvailable,
     TrialExpired,
     TrialOffline,
@@ -59,11 +75,27 @@ struct AuthProbeResult {
     AuthProbeState state = AuthProbeState::TrialOffline;
     DWORD httpCode = 0;
     uint64_t trialRemainingSec = 0;
+    uint64_t cooldownRetryAfterSec = 0;
     SignedReleaseManifest requiredOta{};
     bool hasRequiredOta = false;
     bool pendingPortableSpooferKey = false;
     std::string portableRawKey;
     bool storageSaveBlockedWarning = false;
+};
+
+struct OnlineLeaseResponse {
+    bool networkOk = false;
+    DWORD httpCode = 0;
+    std::string errorCode;
+    std::string verdict;        // ready | active | seat_superseded | revoked
+    std::string sessionId;
+    std::string nextNonce;
+    uint64_t seatEpoch = 0;
+    uint64_t ttlSec = 360;
+    uint64_t heartbeatSec = 120;
+    uint64_t retryAfterSec = 0;
+    bool transferred = false;
+    bool signatureVerified = false;
 };
 
 enum class UiActivateOutcome {
@@ -86,8 +118,10 @@ public:
     void close();
 
 private:
-    bool ensureConnected(const std::wstring& host, DWORD connectMs, DWORD rwMs);
+    bool ensureConnectedLocked(const std::wstring& host, DWORD connectMs, DWORD rwMs);
+    void closeLocked();
 
+    std::mutex mu_;
     void* hSess_ = nullptr;
     void* hConn_ = nullptr;
     std::wstring connectedHost_;
@@ -125,7 +159,49 @@ bool PerformVerifiedOtaUpdate(const SignedReleaseManifest& rel, bool launchWithC
 bool CleanupOtaOldFileAtPathForTest(const std::wstring& exePath);
 
 bool SaveLicenseReceiptAllSlots(const std::string& receipt);
+bool SavePaidLicenseKeyAllSlots(const std::string& licenseKey);
 void DeleteLicenseReceiptAllSlots(const std::string& extraSourcePath = "");
+
+bool ExtractLicenseKeyFromSavedText(const std::string& rawText, std::string& outKey);
+bool FindSavedLicenseKeyAllSlots(std::string& outKey, std::string* outSourcePath = nullptr);
+
+std::string BuildLeaseCanonicalMessage(const std::string& verdict,
+                                       const std::string& licenseKey,
+                                       const std::string& installId,
+                                       const std::string& sessionId,
+                                       uint64_t seatEpoch,
+                                       uint64_t ttlSec,
+                                       const std::string& clientNonce,
+                                       const std::string& nextNonce);
+
+ActivateStatus CheckOnlineSeat(const InstallIdentity& id,
+                               const std::string& rawKey,
+                               OnlineLeaseResponse& outResp,
+                               std::optional<AuthProof>& outProof,
+                               PersistentHttpsClient* client = nullptr);
+
+ActivateStatus StartOnlineSession(const InstallIdentity& id,
+                                  const std::string& rawKey,
+                                  OnlineLeaseResponse& outResp,
+                                  std::optional<AuthProof>& outProof,
+                                  PersistentHttpsClient* client = nullptr);
+
+OnlineLeaseResponse HeartbeatOnlineSession(const InstallIdentity& id,
+                                           const std::string& licenseKey,
+                                           const std::string& sessionId,
+                                           const std::string& nonce,
+                                           std::optional<AuthProof>& outProof,
+                                           PersistentHttpsClient* client = nullptr,
+                                           DWORD connectMs = 3000,
+                                           DWORD rwMs = 4000);
+
+bool EndOnlineSession(const InstallIdentity& id,
+                      const std::string& licenseKey,
+                      const std::string& sessionId,
+                      const std::string& nonce,
+                      PersistentHttpsClient* client = nullptr,
+                      DWORD connectMs = 700,
+                      DWORD rwMs = 800);
 
 std::optional<AuthProof> VerifySignedReceiptEx(const HwidBundle& hb,
                                                const std::string& receiptText,

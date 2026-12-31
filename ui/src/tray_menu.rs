@@ -22,10 +22,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
-    HWND_TOPMOST, IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_NULL, WM_PAINT, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, PostMessageW, RegisterClassExW,
+    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WM_ACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NULL, WM_PAINT, WM_SETCURSOR,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Interface, w};
 
@@ -153,7 +154,11 @@ pub fn build_tray_menu_rows(snap: &UiSnapshot) -> Vec<TrayMenuRow> {
 
     rows.push(TrayMenuRow::Separator);
     rows.push(TrayMenuRow::Item {
-        label: s.tm_quit.to_string(),
+        label: if snap.is_active() {
+            s.tm_quit_active.to_string()
+        } else {
+            s.tm_quit.to_string()
+        },
         tag: String::new(),
         primary: false,
         live_dot: false,
@@ -307,6 +312,7 @@ struct MenuState {
     rows: Vec<TrayMenuRow>,
     rects: Vec<Option<RectF>>,
     hovered: Option<usize>,
+    pressed: Option<usize>,
     pending_action: Option<TrayMenuAction>,
     dpi: u32,
     tracking_leave: bool,
@@ -343,6 +349,7 @@ impl TrayMenuWindow {
             rows: Vec::new(),
             rects: Vec::new(),
             hovered: None,
+            pressed: None,
             pending_action: None,
             dpi: 96,
             tracking_leave: false,
@@ -420,6 +427,7 @@ impl TrayMenuWindow {
             st.text_size = ts;
             st.lang = lang;
             st.hovered = None;
+            st.pressed = None;
             st.pending_action = None;
             st.dpi = dpi;
 
@@ -585,27 +593,61 @@ unsafe extern "system" fn tray_menu_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let cursor_id = if st.hovered.is_some() {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                unsafe {
+                    if let Ok(c) = LoadCursorW(None, cursor_id) {
+                        let _ = SetCursor(Some(c));
+                        return LRESULT(1);
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 * 96.0 / st.dpi as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 * 96.0 / st.dpi as f32;
+            st.pressed = None;
+            for (i, r) in st.rects.iter().enumerate() {
+                if let Some(rc) = r {
+                    if rc.contains(x, y) {
+                        st.pressed = Some(i);
+                        break;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
+            let pressed = st.pressed.take();
             let x = (lparam.0 & 0xFFFF) as i16 as f32 * 96.0 / st.dpi as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 * 96.0 / st.dpi as f32;
             for (i, r) in st.rects.iter().enumerate() {
                 if let Some(rc) = r {
                     if rc.contains(x, y) {
-                        if let TrayMenuRow::Item { action, .. } = &st.rows[i] {
-                            st.pending_action = Some(action.clone());
-                            unsafe {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                                st.surface.discard();
-                                let _ = PostMessageW(
-                                    Some(st.notify_hwnd),
-                                    WM_CR1M_TRAY_MENU_ACTION,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                                let _ = PostMessageW(Some(st.notify_hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                        if pressed == Some(i) {
+                            if let TrayMenuRow::Item { action, .. } = &st.rows[i] {
+                                st.pending_action = Some(action.clone());
+                                unsafe {
+                                    let _ = ShowWindow(hwnd, SW_HIDE);
+                                    st.surface.discard();
+                                    let _ = PostMessageW(
+                                        Some(st.notify_hwnd),
+                                        WM_CR1M_TRAY_MENU_ACTION,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                    let _ = PostMessageW(Some(st.notify_hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                                }
+                                return LRESULT(0);
                             }
-                            return LRESULT(0);
                         }
+                        break;
                     }
                 }
             }
@@ -658,6 +700,7 @@ unsafe extern "system" fn tray_menu_wnd_proc(
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == 0 {
+                st.pressed = None;
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                     st.surface.discard();
@@ -667,6 +710,7 @@ unsafe extern "system" fn tray_menu_wnd_proc(
             LRESULT(0)
         }
         WM_KILLFOCUS => {
+            st.pressed = None;
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 st.surface.discard();

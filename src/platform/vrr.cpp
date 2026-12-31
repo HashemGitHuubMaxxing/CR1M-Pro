@@ -566,7 +566,7 @@ bool TryLaunchFileOrShellW(const std::wstring& target) {
     return reinterpret_cast<intptr_t>(r) > 32;
 }
 
-bool OpenGpuControlPanel(bool preferNvidia, bool preferAmd) {
+bool OpenGpuControlPanel(bool preferNvidia, bool preferAmd, bool preferIntel) {
     wchar_t pfBuf[MAX_PATH]{};
     DWORD pfLen = GetEnvironmentVariableW(L"ProgramFiles", pfBuf, static_cast<DWORD>(sizeof(pfBuf) / sizeof(pfBuf[0])));
     std::wstring pf = (pfLen > 0 && pfLen < static_cast<DWORD>(sizeof(pfBuf) / sizeof(pfBuf[0]))) ? std::wstring(pfBuf, pfLen) : L"C:\\Program Files";
@@ -579,6 +579,10 @@ bool OpenGpuControlPanel(bool preferNvidia, bool preferAmd) {
         if (TryLaunchFileOrShellW(L"shell:AppsFolder\\NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj!NVIDIACorp.NVIDIAControlPanel")) {
             return true;
         }
+        std::wstring nvCpl = pf + L"\\NVIDIA Corporation\\Control Panel Client\\nvcplui.exe";
+        if (GetFileAttributesW(nvCpl.c_str()) != INVALID_FILE_ATTRIBUTES && TryLaunchFileOrShellW(nvCpl)) {
+            return true;
+        }
     }
     if (preferAmd) {
         std::wstring amdApp = pf + L"\\AMD\\CNext\\CNext\\RadeonSoftware.exe";
@@ -586,6 +590,15 @@ bool OpenGpuControlPanel(bool preferNvidia, bool preferAmd) {
             return true;
         }
         if (TryLaunchFileOrShellW(L"shell:AppsFolder\\AdvancedMicroDevicesInc-2.AMDRadeonSoftware_0a9344xs7nr4m!AMDRadeonSoftware")) {
+            return true;
+        }
+    }
+    if (preferIntel) {
+        std::wstring intelApp = pf + L"\\Intel\\Intel Graphics Software\\IntelGraphicsSoftware.exe";
+        if (GetFileAttributesW(intelApp.c_str()) != INVALID_FILE_ATTRIBUTES && TryLaunchFileOrShellW(intelApp)) {
+            return true;
+        }
+        if (TryLaunchFileOrShellW(L"shell:AppsFolder\\AppUp.IntelGraphicsExperience_8j3eq9eme6ctt!App")) {
             return true;
         }
     }
@@ -908,14 +921,92 @@ int DetectMaxMonitorHz() {
     return maxHz >= 30 ? maxHz : (primHz >= 30 ? primHz : 60);
 }
 
-int ComputeSafeTargetFps(const ModConfig& cfg, int monitorHz) {
-    if (cfg.targetFpsOverride >= 30) return std::min(cfg.targetFpsOverride, 154);
+int DetectProcessMonitorHz(DWORD pid, int fallbackHz) {
+    if (pid == 0) return (fallbackHz >= 30) ? fallbackHz : DetectMaxMonitorHz();
+
+    struct FindWinCtx {
+        DWORD pid = 0;
+        HWND bestHwnd = NULL;
+        int64_t bestArea = 0;
+        bool sawIconic = false;
+    } ctx;
+    ctx.pid = pid;
+
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<FindWinCtx*>(lp);
+        DWORD wpid = 0;
+        GetWindowThreadProcessId(hwnd, &wpid);
+        if (wpid != c->pid || !IsWindowVisible(hwnd)) return TRUE;
+        if (IsIconic(hwnd)) {
+            c->sawIconic = true;
+            return TRUE;
+        }
+        RECT rc{};
+        if (GetWindowRect(hwnd, &rc)) {
+            int64_t w = static_cast<int64_t>(rc.right - rc.left);
+            int64_t h = static_cast<int64_t>(rc.bottom - rc.top);
+            if (w >= 320 && h >= 200) {
+                int64_t area = w * h;
+                if (area > c->bestArea) {
+                    c->bestArea = area;
+                    c->bestHwnd = hwnd;
+                }
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    if (ctx.bestHwnd) {
+        HMONITOR hmon = MonitorFromWindow(ctx.bestHwnd, MONITOR_DEFAULTTONEAREST);
+        if (hmon) {
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(hmon, &mi)) {
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+                    dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 1000) {
+                    return static_cast<int>(dm.dmDisplayFrequency);
+                }
+            }
+        }
+    }
+    if (ctx.sawIconic && fallbackHz >= 30) {
+        return fallbackHz;
+    }
+    return (fallbackHz >= 30) ? fallbackHz : DetectMaxMonitorHz();
+}
+
+int ComputeVrrSmoothCeiling(int monitorHz) {
+    if (monitorHz >= 240) return kMaxTargetFps;
+    if (monitorHz >= 170) {
+        // Reflex / Blur Busters VRR ceiling: Hz - ceil(Hz^2 / 4096)
+        // Gives +0.26 to +0.29 ms scanout headroom for both NVIDIA G-SYNC & AMD FreeSync
+        // (e.g. 180 Hz -> 172 FPS, 200 Hz -> 190 FPS, 240+ Hz -> 225 FPS).
+        int drop = (monitorHz * monitorHz + 4095) / 4096;
+        if (drop < 3) drop = 3;
+        int cap = monitorHz - drop;
+        if (cap < 154) cap = 154;
+        return std::min(cap, kMaxTargetFps);
+    }
     if (monitorHz >= 160) return 154;
     if (monitorHz >= 140) return 136;
-    if (monitorHz >= 115) return 114;
-    if (monitorHz >= 95)  return 95;
+    if (monitorHz >= 120) return 114;
+    if (monitorHz >= 100) return monitorHz - 5;
     if (monitorHz >= 70)  return monitorHz - 3;
     return 120;
+}
+
+int ComputeSafeTargetFps(const ModConfig& cfg, int monitorHz) {
+    // Smooth VRR ceiling is permanently enforced (max 225 FPS) for tear free, zero slow-motion pacing.
+    if (cfg.targetFpsOverride >= kMinTargetFps) {
+        int req = std::min(cfg.targetFpsOverride, kMaxTargetFps);
+        if (monitorHz >= 70) {
+            return std::min(req, ComputeVrrSmoothCeiling(monitorHz));
+        }
+        return req;
+    }
+    return ComputeVrrSmoothCeiling(monitorHz);
 }
 
 bool EnsureExeGpuPreferences(const std::wstring& exePath, bool allowSwapEffectUpgrade,
@@ -1037,6 +1128,45 @@ VrrAuditResult AuditVrrHardware(const ModConfig& cfg) {
     return vr;
 }
 
+void RefreshWinVrrRegStatus(VrrAuditResult& vr) {
+    std::wstring winReg = ReadWinVrrReg();
+    vr.winVrrRegEnabled = (FindDxTokenCaseInsensitive(winReg, L"VRROptimizeEnable=1") != std::wstring::npos);
+    vr.globalSwapBefore = InspectSwapEffectToken(winReg);
+
+    bool primaryIsAmd = (vr.primaryAdapterVendorId == 0x1002u) || (vr.isHybridIgpuDisplay && vr.hasAmdGpu);
+    bool primaryIsNvidia = (!vr.isHybridIgpuDisplay && vr.hasNvidiaGpu &&
+                            (vr.primaryAdapterVendorId == 0x10DEu || vr.primaryAdapterVendorId == 0u));
+    bool vrrCapableOrUnknown = (!vr.primaryVrrHardwareKnown || vr.primaryVrrHardwareSupported);
+    bool winOff = vrrCapableOrUnknown && !vr.winVrrRegEnabled;
+    bool amdOff = (primaryIsAmd && vr.adlxChecked && vr.adlxFreeSyncSupported && !vr.adlxFreeSyncEnabled);
+    bool amdNeedManual = (primaryIsAmd && vr.primaryVrrHardwareSupported && !vr.adlxChecked);
+    bool nvOff  = (primaryIsNvidia && vr.nvDrsChecked && vrrCapableOrUnknown && vr.nvVrrMode < 2u);
+    vr.manualControlPanelNeeded = (amdNeedManual || nvOff);
+    vr.needsPrompt = (winOff || vr.preflightPlan.promptGlobalSwapEnable || amdOff || amdNeedManual || nvOff);
+}
+
+std::string GetGpuPanelVendorLabel(const VrrAuditResult& vr) {
+    bool primaryIsAmd = (vr.primaryAdapterVendorId == 0x1002u) || (vr.isHybridIgpuDisplay && vr.hasAmdGpu);
+    bool primaryIsNvidia = (!vr.isHybridIgpuDisplay && vr.hasNvidiaGpu &&
+                            (vr.primaryAdapterVendorId == 0x10DEu || vr.primaryAdapterVendorId == 0u));
+    if (primaryIsNvidia) return "NVIDIA";
+    if (primaryIsAmd) return "AMD";
+    if (vr.hasNvidiaGpu) return "NVIDIA";
+    if (vr.hasAmdGpu) return "AMD";
+    if (vr.primaryAdapterVendorId == 0x8086u || vr.renderVendorId == 0x8086u) return "INTEL";
+    return "WINDOWS";
+}
+
+bool IsDriverVrrOff(const VrrAuditResult& vr) {
+    bool primaryIsAmd = (vr.primaryAdapterVendorId == 0x1002u) || (vr.isHybridIgpuDisplay && vr.hasAmdGpu);
+    bool primaryIsNvidia = (!vr.isHybridIgpuDisplay && vr.hasNvidiaGpu &&
+                            (vr.primaryAdapterVendorId == 0x10DEu || vr.primaryAdapterVendorId == 0u));
+    bool vrrCapableOrUnknown = (!vr.primaryVrrHardwareKnown || vr.primaryVrrHardwareSupported);
+    bool amdOff = (primaryIsAmd && vr.adlxChecked && vr.adlxFreeSyncSupported && !vr.adlxFreeSyncEnabled);
+    bool nvOff  = (primaryIsNvidia && vr.nvDrsChecked && vrrCapableOrUnknown && vr.nvVrrMode < 2u);
+    return amdOff || nvOff;
+}
+
 void ApplyLaunchTimeVrrPolicies(VrrAuditResult& vr, const ModConfig& cfg) {
     if (vr.preflightPlan.allowSwapEffectUpgradeWrite && vr.globalSwapBefore == SwapTokenState::Missing) {
         if (EnableWinVrrReg(true, true)) {
@@ -1049,24 +1179,23 @@ void ApplyLaunchTimeVrrPolicies(VrrAuditResult& vr, const ModConfig& cfg) {
         CheckOrSetNvDrsGsync(2, vr.nvDrsChecked, vr.nvVrrMode);
     }
     if (cfg.autoVrr == "YES" && vr.needsPrompt) {
-        ApplyRecommendedVrrFixes(vr);
+        ApplyRecommendedVrrFixes(vr, false);
     }
 }
 
-bool ApplyRecommendedVrrFixes(VrrAuditResult& vr) {
+bool ApplyRecommendedVrrFixes(VrrAuditResult& vr, bool forceEnableWinVrr) {
     bool primaryIsAmd = (vr.primaryAdapterVendorId == 0x1002u) || (vr.isHybridIgpuDisplay && vr.hasAmdGpu);
     bool primaryIsNvidia = (!vr.isHybridIgpuDisplay && vr.hasNvidiaGpu &&
                             (vr.primaryAdapterVendorId == 0x10DEu || vr.primaryAdapterVendorId == 0u));
     bool vrrCapableOrUnknown = (!vr.primaryVrrHardwareKnown || vr.primaryVrrHardwareSupported);
-    bool winOff = vrrCapableOrUnknown && !vr.winVrrRegEnabled;
+    bool winOff = (forceEnableWinVrr || vrrCapableOrUnknown) && !vr.winVrrRegEnabled;
     bool amdGlobalSwapOff = vr.preflightPlan.promptGlobalSwapEnable;
     bool amdOff = (primaryIsAmd && vr.adlxChecked && vr.adlxFreeSyncSupported && !vr.adlxFreeSyncEnabled);
-    bool nvOff  = (primaryIsNvidia && vr.nvDrsChecked && vrrCapableOrUnknown && vr.nvVrrMode < 2u);
+    bool nvOff  = (primaryIsNvidia && vr.nvDrsChecked && (forceEnableWinVrr || vrrCapableOrUnknown) && vr.nvVrrMode < 2u);
 
     bool anyApplied = false;
     if (winOff || amdGlobalSwapOff) {
         if (EnableWinVrrReg(vr.preflightPlan.allowSwapEffectUpgradeWrite, false)) {
-            vr.winVrrRegEnabled = true;
             anyApplied = true;
         }
     }
@@ -1080,20 +1209,13 @@ bool ApplyRecommendedVrrFixes(VrrAuditResult& vr) {
         if (vr.nvVrrMode >= 2u) anyApplied = true;
     }
 
-    bool amdNeedManual = (primaryIsAmd && vr.primaryVrrHardwareSupported && !vr.adlxChecked);
-    bool stillWinOff = vrrCapableOrUnknown && !vr.winVrrRegEnabled;
-    bool stillAmdOff = (primaryIsAmd && vr.adlxChecked && vr.adlxFreeSyncSupported && !vr.adlxFreeSyncEnabled);
-    bool stillNvOff  = (primaryIsNvidia && vr.nvDrsChecked && vrrCapableOrUnknown && vr.nvVrrMode < 2u);
-    vr.manualControlPanelNeeded = (amdNeedManual || stillNvOff);
-    vr.needsPrompt = (stillWinOff || stillAmdOff || amdNeedManual || stillNvOff);
+    RefreshWinVrrRegStatus(vr);
     return anyApplied;
 }
 
 bool OpenGpuAppForVrr(const VrrAuditResult& vr) {
-    bool primaryIsAmd = (vr.primaryAdapterVendorId == 0x1002u) || (vr.isHybridIgpuDisplay && vr.hasAmdGpu);
-    bool primaryIsNvidia = (!vr.isHybridIgpuDisplay && vr.hasNvidiaGpu &&
-                            (vr.primaryAdapterVendorId == 0x10DEu || vr.primaryAdapterVendorId == 0u));
-    return OpenGpuControlPanel(primaryIsNvidia, primaryIsAmd);
+    std::string vendor = GetGpuPanelVendorLabel(vr);
+    return OpenGpuControlPanel(vendor == "NVIDIA", vendor == "AMD", vendor == "INTEL");
 }
 
 VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const AuthProof& proof) {
@@ -1206,7 +1328,7 @@ VrrAuditResult RunVrrPreflight(const ModConfig& cfg, bool nonInteractive, const 
             }
             SetColor(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
         } else if (openApp) {
-            OpenGpuControlPanel(primaryIsNvidia, primaryIsAmd);
+            OpenGpuAppForVrr(vr);
             SetColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
             ConPrint(TR("  [+] Opened GPU display settings. Enable VRR / G-SYNC / FreeSync, then continue launching.\n",
                         "  [+] \xD0\x9E\xD1\x82\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82\xD1\x8B \xD0\xBD\xD0\xB0\xD1\x81\xD1\x82\xD1\x80\xD0\xBE\xD0\xB9\xD0\xBA\xD0\xB8 \xD0\xB4\xD0\xB8\xD1\x81\xD0\xBF\xD0\xBB\xD0\xB5\xD1\x8F GPU. \xD0\x92\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB8\xD1\x82\xD0\xB5 VRR / G-SYNC / FreeSync.\n"));
